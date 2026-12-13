@@ -1,0 +1,26 @@
+{
+  "version": 2,
+  "name": "cycleiq-scanner",
+  "builds": [
+    {
+      "src": "index.html",
+      "use": "@vercel/static"
+    }
+  ],
+  "routes": [
+    {
+      "src": "/(.*)",
+      "dest": "/$1"
+    }
+  ],
+  "headers": [
+    {
+      "source": "/(.*)",
+      "headers": [
+        { "key": "Permissions-Policy",   "value": "camera=*" },
+        { "key": "Cross-Origin-Opener-Policy",   "value": "same-origin-allow-popups" },
+        { "key": "X-Content-Type-Options", "value": "nosniff" }
+      ]
+    }
+  ]
+}

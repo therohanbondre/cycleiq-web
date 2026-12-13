@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>CYCLE IQ Scanner</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+
+  <!-- ═══════════════════════════════════════════
+       SCREEN 1 — SCANNER
+  ═══════════════════════════════════════════ -->
+  <div id="screen-scanner" class="screen active">
+
+    <!-- Header -->
+    <div class="header">
+      <button class="icon-btn" id="btn-back" aria-label="Back">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
+             stroke-linecap="round" stroke-linejoin="round">
+          <polyline points="15 18 9 12 15 6"/>
+        </svg>
+      </button>
+      <div class="logo-wrap">
+        <img src="assets/logo.png" alt="CYCLE IQ" class="logo" onerror="this.style.display='none';document.getElementById('logo-text').style.display='block'"/>
+        <span id="logo-text" style="display:none;font-weight:700;color:#4a3ea8;font-size:1.1rem;">CYCLE IQ™</span>
+      </div>
+      <button class="icon-btn" id="btn-flash" aria-label="Flash">
+        <svg id="flash-icon" viewBox="0 0 24 24" fill="currentColor">
+          <path d="M13 2L4.5 13.5H11L10 22L19.5 10.5H13L13 2Z"/>
+        </svg>
+      </button>
+    </div>
+
+    <!-- Instruction banner -->
+    <div class="banner" id="banner">
+      <div class="banner-icon">
+        <svg viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2">
+          <rect x="2" y="6" width="20" height="14" rx="3"/>
+          <circle cx="12" cy="13" r="3"/>
+          <path d="M9 6V5a1 1 0 011-1h4a1 1 0 011 1v1"/>
+        </svg>
+      </div>
+      <div class="banner-text">
+        <strong>Align your test strip within the guide</strong>
+        <span id="banner-sub">Keep C, R, T on the left and LH Test on the right</span>
+      </div>
+    </div>
+
+    <!-- Camera / scanning area -->
+    <div class="scan-area" id="scan-area">
+      <video id="video" autoplay playsinline muted></video>
+      <canvas id="overlay-canvas"></canvas>
+
+      <!-- Ghost cassette (shown when not aligned) -->
+      <div class="ghost-cassette" id="ghost-cassette">
+        <img src="assets/cassette_lh.png" alt="" id="ghost-img" />
+      </div>
+
+      <!-- Guide outline drawn in CSS -->
+      <div class="guide-outline" id="guide-outline"></div>
+
+      <!-- C R T pills -->
+      <div class="crt-pills" id="crt-pills">
+        <div class="pill pill-c">C</div>
+        <div class="pill pill-r">R</div>
+        <div class="pill pill-t">T</div>
+      </div>
+
+      <!-- Test label pill (right side) -->
+      <div class="test-pill" id="test-pill">LH Test</div>
+
+      <!-- Status bar -->
+      <div class="status-bar" id="status-bar">
+        <div class="status-icon" id="status-icon">
+          <svg id="icon-check" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="3"
+               stroke-linecap="round" stroke-linejoin="round" style="display:none">
+            <polyline points="20 6 9 17 4 12"/>
+          </svg>
+          <span id="icon-warn" style="font-weight:700;font-size:1.2rem;color:#1e1e1e;">!</span>
+        </div>
+        <div class="status-text">
+          <div class="status-title" id="status-title">Align the cassette</div>
+          <div class="status-sub" id="status-sub">Fit it inside the outline</div>
+        </div>
+      </div>
+
+      <!-- Result card (shown after capture) -->
+      <div class="result-card" id="result-card" style="display:none">
+        <div class="result-title" id="result-test-label">LH test result</div>
+        <div class="result-value" id="result-value">—</div>
+        <div class="result-range" id="result-range"></div>
+        <div class="result-disclaimer">Estimate only, not a diagnosis.</div>
+        <div class="result-disclaimer">Check with a doctor before acting on it.</div>
+        <div class="result-rescan">Tap here to scan again</div>
+      </div>
+
+      <!-- Toast -->
+      <div class="toast" id="toast"></div>
+    </div>
+
+    <!-- Bottom buttons -->
+    <div class="bottom-bar">
+      <button class="bottom-btn" id="btn-help">
+        <div class="help-circle">?</div>
+        <span>Help</span>
+      </button>
+      <button class="shutter-btn" id="btn-capture">
+        <svg viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2">
+          <rect x="2" y="6" width="20" height="14" rx="3"/>
+          <circle cx="12" cy="13" r="3"/>
+          <path d="M9 6V5a1 1 0 011-1h4a1 1 0 011 1v1"/>
+        </svg>
+      </button>
+      <button class="bottom-btn" id="btn-gallery">
+        <div class="gallery-icon">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="3" y="3" width="18" height="18" rx="2"/>
+            <circle cx="8.5" cy="8.5" r="1.5"/>
+            <polyline points="21 15 16 10 5 21"/>
+          </svg>
+        </div>
+        <span>Gallery</span>
+      </button>
+    </div>
+
+    <!-- Hidden file input for gallery -->
+    <input type="file" id="gallery-input" accept="image/*" style="display:none" />
+    <!-- Hidden switch button (keyboard shortcut T) -->
+    <button id="btn-switch" style="display:none"></button>
+  </div>
+
+  <!-- ═══════════════════════════════════════════
+       SCREEN 2 — HELP
+  ═══════════════════════════════════════════ -->
+  <div id="screen-help" class="screen">
+    <div class="help-screen">
+      <button class="icon-btn" id="btn-help-back">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
+             stroke-linecap="round" stroke-linejoin="round">
+          <polyline points="15 18 9 12 15 6"/>
+        </svg>
+      </button>
+      <h2>How to use</h2>
+      <div class="help-steps">
+        <div class="help-step">
+          <div class="step-num">1</div>
+          <p>Place the cassette flat on a table under good light</p>
+        </div>
+        <div class="help-step">
+          <div class="step-num">2</div>
+          <p>Hold your camera directly over it, filling the guide outline</p>
+        </div>
+        <div class="help-step">
+          <div class="step-num">3</div>
+          <p>Wait for <strong>Perfect Alignment!</strong> then tap the camera button</p>
+        </div>
+        <div class="help-step">
+          <div class="step-num">4</div>
+          <p>Your result appears on screen in seconds</p>
+        </div>
+      </div>
+      <div class="help-tips">
+        <h3>Tips</h3>
+        <ul>
+          <li>Keep C, R, T labels on the left side</li>
+          <li>Keep the test label (LH / FSH) on the right</li>
+          <li>Hold the camera steady — wait for "Hold still…"</li>
+          <li>Use Gallery to load a saved photo instead</li>
+          <li>Tap <strong>T</strong> to switch between LH and FSH test</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+
+  <script src="config.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
