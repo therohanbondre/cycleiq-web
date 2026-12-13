@@ -6,7 +6,8 @@
  * to override the default without editing app.js.
  *
  * Example:
- *   window.CYCLEIQ_API_URL = "https://cycleiq-ml.onrender.com";
+ *   window.CYCLEIQ_API_URL = "https://cycleiq-ml-service-1.onrender.com";
+
  */
 
 // Leave empty to use the default set in app.js
