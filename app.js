@@ -271,11 +271,16 @@ function startScanLine() {
   scanPassed   = false;
   scanLastTime = performance.now();
 
+  // Get the actual pixel height of the scan area
+  const scanArea = document.getElementById("scan-area");
+  const areaH    = scanArea.offsetHeight;
+
   scanLineWrap.classList.add("active");
   scanLineWrap.classList.remove("fail");
+  scanProgress.classList.remove("fail-text");
   scanProgress.classList.add("show");
   scanProgress.textContent = "SCANNING…";
-  scanLineEl.style.top = "0%";
+  scanLineEl.style.top = "0px";
 
   scanRAF = requestAnimationFrame(scanStep);
 }
@@ -285,20 +290,20 @@ function stopScanLine(success) {
   if (scanRAF) { cancelAnimationFrame(scanRAF); scanRAF = null; }
 
   if (success) {
-    // Flash green then hide
     scanLineWrap.classList.remove("fail");
+    scanProgress.classList.remove("fail-text");
     scanProgress.textContent = "✓ CAPTURED";
     setTimeout(() => {
       scanLineWrap.classList.remove("active");
       scanProgress.classList.remove("show");
     }, 600);
   } else {
-    // Flash red briefly then reset
     scanLineWrap.classList.add("fail");
+    scanProgress.classList.add("fail-text");
     scanProgress.textContent = "✗ RETRY";
     setTimeout(() => {
       scanLineWrap.classList.remove("active", "fail");
-      scanProgress.classList.remove("show");
+      scanProgress.classList.remove("show", "fail-text");
     }, 900);
   }
 }
@@ -310,33 +315,32 @@ function scanStep(now) {
   scanLastTime  = now;
   scanY = Math.min(scanY + elapsed / SCAN_DURATION_MS, 1.0);
 
-  // Move the line
-  scanLineEl.style.top = `${scanY * 100}%`;
+  // Move line using pixel height of scan area
+  const scanArea = document.getElementById("scan-area");
+  const areaH    = scanArea.offsetHeight;
+  const topPx    = Math.floor(scanY * areaH);
+  scanLineEl.style.top = `${topPx}px`;
 
-  // Sample the frame at the current scan line position and validate
-  // We validate at 3 key points: 25%, 55%, 85% of the sweep
+  // Validate at 3 checkpoints: 25%, 55%, 85%
   if (!scanPassed) {
     const checkPoints = [0.25, 0.55, 0.85];
     for (const cp of checkPoints) {
-      if (Math.abs(scanY - cp) < 0.03) {
+      if (Math.abs(scanY - cp) < 0.025) {
         const check = validateCurrentFrame();
         if (!check.ok) {
-          // Validation failed — stop, show reason, reset
           stopScanLine(false);
           notify(check.reason, 3);
           setAligned(false, check.reason);
           hits = 0;
           return;
         }
-        // Passed this checkpoint
-        const pct = Math.round(cp * 100);
-        scanProgress.textContent = `SCANNING… ${pct}%`;
+        scanProgress.textContent = `SCANNING… ${Math.round(cp * 100)}%`;
       }
     }
   }
 
   if (scanY >= 1.0) {
-    // Line reached bottom — do final full validation then capture
+    // Final validation at bottom
     const finalCheck = validateCurrentFrame();
     if (!finalCheck.ok) {
       stopScanLine(false);
@@ -345,7 +349,6 @@ function scanStep(now) {
       hits = 0;
       return;
     }
-    // All checks passed — capture
     scanPassed = true;
     stopScanLine(true);
     executeCaptureAndAnalyse();
