@@ -1,20 +1,20 @@
 /**
  * CYCLE IQ Web Scanner
- * Replicates scanner.py behaviour in the browser.
- * Connects to the existing FastAPI ml-service for analysis.
- *
- * All scanner.py logic (alignment hints, rejection messages,
- * result display) is preserved exactly.
+ * Pre-capture validation pipeline (mirrors scanner.py exactly):
+ *   1. Brightness check        — too dark / too bright → reject
+ *   2. Blur check              — Laplacian variance too low → reject
+ *   3. Background check        — cassette too small in frame → reject
+ *   4. CRT line visibility     — no visible dark bands at C/R/T positions → reject
+ *   5. Strip alignment         — cassette not centred / not filling guide → reject
+ *   6. Wrong test strip        — FSH strip in LH mode or vice versa → reject
+ * Only when ALL checks pass → send to ml-service → store result locally.
  */
 
-// ── Config ──────────────────────────────────────────────
-// Set this to your deployed ml-service URL (Render / Railway / etc.)
-// For local testing use: http://localhost:8000
-const API_BASE = window.CYCLEIQ_API_URL || "https://your-ml-service.onrender.com";
+// ── Config ───────────────────────────────────────────────
+const API_BASE    = window.CYCLEIQ_API_URL || "https://your-ml-service.onrender.com";
+const HOLD_FRAMES = 3;   // consecutive good frames before "Perfect Alignment"
 
-const HOLD_FRAMES = 3;   // good frames before "Perfect Alignment"
-
-// ── State ───────────────────────────────────────────────
+// ── State ────────────────────────────────────────────────
 let currentTest   = "LH";
 let flashOn       = false;
 let aligned       = false;
@@ -22,40 +22,231 @@ let hits          = 0;
 let frameCount    = 0;
 let analysing     = false;
 let resultShowing = false;
-let photoBlob     = null;   // gallery photo
+let photoBlob     = null;
 let stream        = null;
 let animFrame     = null;
 let toastTimer    = null;
 
-// ── DOM refs ────────────────────────────────────────────
-const video          = document.getElementById("video");
-const overlayCanvas  = document.getElementById("overlay-canvas");
-const ctx            = overlayCanvas.getContext("2d");
-const statusIcon     = document.getElementById("status-icon");
-const statusTitle    = document.getElementById("status-title");
-const statusSub      = document.getElementById("status-sub");
-const iconCheck      = document.getElementById("icon-check");
-const iconWarn       = document.getElementById("icon-warn");
-const guideOutline   = document.getElementById("guide-outline");
-const ghostCassette  = document.getElementById("ghost-cassette");
-const ghostImg       = document.getElementById("ghost-img");
-const testPill       = document.getElementById("test-pill");
-const bannerSub      = document.getElementById("banner-sub");
-const resultCard     = document.getElementById("result-card");
-const resultValue    = document.getElementById("result-value");
-const resultRange    = document.getElementById("result-range");
-const resultTestLbl  = document.getElementById("result-test-label");
-const shutterBtn     = document.getElementById("btn-capture");
-const toast          = document.getElementById("toast");
-const galleryInput   = document.getElementById("gallery-input");
+// ── DOM refs ─────────────────────────────────────────────
+const video         = document.getElementById("video");
+const overlayCanvas = document.getElementById("overlay-canvas");
+const ctx           = overlayCanvas.getContext("2d");
+const statusIcon    = document.getElementById("status-icon");
+const statusTitle   = document.getElementById("status-title");
+const statusSub     = document.getElementById("status-sub");
+const iconCheck     = document.getElementById("icon-check");
+const iconWarn      = document.getElementById("icon-warn");
+const guideOutline  = document.getElementById("guide-outline");
+const ghostCassette = document.getElementById("ghost-cassette");
+const ghostImg      = document.getElementById("ghost-img");
+const testPill      = document.getElementById("test-pill");
+const bannerSub     = document.getElementById("banner-sub");
+const resultCard    = document.getElementById("result-card");
+const resultValue   = document.getElementById("result-value");
+const resultRange   = document.getElementById("result-range");
+const resultTestLbl = document.getElementById("result-test-label");
+const shutterBtn    = document.getElementById("btn-capture");
+const toast         = document.getElementById("toast");
+const galleryInput  = document.getElementById("gallery-input");
 
-// Analysing overlay (created dynamically)
+// Analysing overlay
 const analysingOverlay = document.createElement("div");
 analysingOverlay.className = "analysing-overlay";
-analysingOverlay.innerHTML = `<div class="spinner"></div><span>Analysing…</span>`;
+analysingOverlay.innerHTML = `<div class="spinner"></div><span id="analysing-label">Checking image…</span>`;
 document.body.appendChild(analysingOverlay);
+const analysingLabel = document.getElementById("analysing-label");
 
-// ── Camera ──────────────────────────────────────────────
+// ════════════════════════════════════════════════════════
+//  PRE-CAPTURE VALIDATION (all run on the captured frame)
+// ════════════════════════════════════════════════════════
+
+/**
+ * Run the full validation pipeline on a canvas.
+ * Returns { ok: true } or { ok: false, reason: "..." }
+ */
+function validateFrame(canvas) {
+  const w = canvas.width;
+  const h = canvas.height;
+
+  // Sample the centre 60% of the frame (guide region)
+  const cx = Math.floor(w * 0.20);
+  const cy = Math.floor(h * 0.20);
+  const cw = Math.floor(w * 0.60);
+  const ch = Math.floor(h * 0.60);
+
+  // Guard — canvas too small
+  if (cw < 10 || ch < 10) return { ok: false, reason: "Image too small to analyse" };
+
+  const centreCtx = canvas.getContext("2d");
+  let centre;
+  try {
+    centre = centreCtx.getImageData(cx, cy, cw, ch).data;
+  } catch (e) {
+    return { ok: false, reason: "Could not read image data — try again" };
+  }
+
+  const SAMPLE = 4;   // sample every 4th pixel for performance
+
+  // ── 1. BRIGHTNESS CHECK ─────────────────────────────
+  let totalBright = 0, nBright = 0;
+  for (let i = 0; i < centre.length; i += 4 * SAMPLE) {
+    totalBright += (centre[i] + centre[i+1] + centre[i+2]) / 3;
+    nBright++;
+  }
+  const brightness = nBright > 0 ? totalBright / nBright : 128;
+
+  if (brightness < 20)  return { ok: false, reason: "Image too dark — improve lighting or enable flash" };
+  if (brightness > 248) return { ok: false, reason: "Image too bright — reduce lighting" };
+
+  // ── 2. BLUR CHECK (approximate Laplacian variance) ──
+  // For each sampled pixel compute |4p - N - S - E - W|
+  const px = (r, c) => {
+    const row = Math.min(Math.max(r, 0), ch - 1);
+    const col = Math.min(Math.max(c, 0), cw - 1);
+    const idx = (row * cw + col) * 4;
+    return (centre[idx] + centre[idx+1] + centre[idx+2]) / 3;
+  };
+
+  let lapSum = 0, lapCount = 0;
+  for (let r = SAMPLE; r < ch - SAMPLE; r += SAMPLE) {
+    for (let c = SAMPLE; c < cw - SAMPLE; c += SAMPLE) {
+      const lap = Math.abs(4 * px(r, c) - px(r-SAMPLE, c) - px(r+SAMPLE, c) - px(r, c-SAMPLE) - px(r, c+SAMPLE));
+      lapSum += lap * lap;
+      lapCount++;
+    }
+  }
+  const lapVar = lapCount > 0 ? lapSum / lapCount : 999;
+  if (lapVar < 25) return { ok: false, reason: "Image too blurry — hold the camera steady" };
+
+  // ── 3. BACKGROUND CHECK ──────────────────────────────
+  let whitePx = 0, totalPx = 0;
+  for (let i = 0; i < centre.length; i += 4 * SAMPLE) {
+    if ((centre[i] + centre[i+1] + centre[i+2]) / 3 > 160) whitePx++;
+    totalPx++;
+  }
+  if (totalPx > 0 && whitePx / totalPx < 0.25) {
+    return { ok: false, reason: "Too much background — move the cassette closer" };
+  }
+
+  // ── 4. CRT LINE VISIBILITY CHECK ─────────────────────
+  const linePositions = currentTest === "FSH"
+    ? { C: 0.388, R: 0.455, T: 0.517 }
+    : { C: 0.390, R: 0.455, T: 0.520 };
+
+  const colStart = Math.floor(cw * 0.30);
+  const colEnd   = Math.floor(cw * 0.50);
+  const colCount = colEnd - colStart;
+
+  const rowAvg = (row) => {
+    const r = Math.min(Math.max(row, 0), ch - 1);
+    let s = 0;
+    for (let c = colStart; c < colEnd; c++) {
+      const idx = (r * cw + c) * 4;
+      s += (centre[idx] + centre[idx+1] + centre[idx+2]) / 3;
+    }
+    return colCount > 0 ? s / colCount : 128;
+  };
+
+  const missing = [], unreadable = [];
+  for (const [label, frac] of Object.entries(linePositions)) {
+    const row     = Math.min(Math.max(Math.floor(frac * ch), 3), ch - 4);
+    const lineVal = rowAvg(row);
+    const paper   = (rowAvg(row - 3) + rowAvg(row + 3)) / 2;
+    const contrast = paper - lineVal;
+
+    if      (paper < 60)   unreadable.push(label);
+    else if (paper > 248)  unreadable.push(label);
+    else if (contrast < 3) missing.push(label);
+  }
+
+  if (unreadable.length > 0) return { ok: false, reason: `Lines unreadable (${unreadable.join(", ")}) — retake photo` };
+  if (missing.length > 0)    return { ok: false, reason: `${missing.join(", ")} line(s) not visible — check the strip` };
+
+  // ── 5. ALIGNMENT CHECK (cassette centred) ────────────
+  let leftSum = 0, rightSum = 0, leftN = 0, rightN = 0;
+  const midCol = Math.floor(cw / 2);
+  for (let r = 0; r < ch; r += SAMPLE) {
+    for (let c = 0; c < cw; c += SAMPLE) {
+      const idx = (r * cw + c) * 4;
+      const lum = (centre[idx] + centre[idx+1] + centre[idx+2]) / 3;
+      if (c < midCol) { leftSum += lum; leftN++; }
+      else            { rightSum += lum; rightN++; }
+    }
+  }
+  const leftAvg   = leftN  > 0 ? leftSum  / leftN  : 128;
+  const rightAvg  = rightN > 0 ? rightSum / rightN : 128;
+  const imbalance = Math.abs(leftAvg - rightAvg) / Math.max(leftAvg, rightAvg, 1);
+  if (imbalance > 0.35) return { ok: false, reason: "Centre the cassette in the outline" };
+
+  // ── 6. WRONG TEST STRIP CHECK ────────────────────────
+  const lcs = Math.floor(cw * 0.72);
+  const lce = Math.floor(cw * 0.95);
+  const lrs = Math.floor(ch * 0.30);
+  const lre = Math.floor(ch * 0.70);
+
+  let rSum = 0, gSum = 0, bSum = 0, labelN = 0;
+  for (let r = lrs; r < lre; r += SAMPLE) {
+    for (let c = lcs; c < lce; c += SAMPLE) {
+      const idx = (r * cw + c) * 4;
+      rSum += centre[idx];
+      gSum += centre[idx + 1];
+      bSum += centre[idx + 2];
+      labelN++;
+    }
+  }
+
+  if (labelN > 0) {
+    const rAvg   = rSum / labelN;
+    const gAvg   = gSum / labelN;
+    const bAvg   = bSum / labelN;
+    const warmth = (rAvg - bAvg) / Math.max(rAvg, bAvg, gAvg, 1);
+    const THRESH = 0.12;
+
+    if (currentTest === "LH"  && warmth < -THRESH) return { ok: false, reason: "Wrong test strip — you selected LH but this looks like an FSH strip" };
+    if (currentTest === "FSH" && warmth >  THRESH) return { ok: false, reason: "Wrong test strip — you selected FSH but this looks like an LH strip" };
+  }
+
+  // ── ALL CHECKS PASSED ────────────────────────────────
+  return { ok: true };
+}
+
+// ════════════════════════════════════════════════════════
+//  RESULT STORAGE (localStorage)
+// ════════════════════════════════════════════════════════
+
+function saveResult(testType, result) {
+  try {
+    const history = JSON.parse(localStorage.getItem("cycleiq_results") || "[]");
+    history.unshift({
+      id:          Date.now(),
+      timestamp:   new Date().toISOString(),
+      testType,
+      test_result:   result.test_result,
+      hormone_level: result.hormone_level,
+      hormone_range: result.hormone_range,
+      error_type:    result.error_type || null,
+    });
+    // Keep last 50 results
+    if (history.length > 50) history.length = 50;
+    localStorage.setItem("cycleiq_results", JSON.stringify(history));
+    console.log(`[CycleIQ] Result saved. Total stored: ${history.length}`);
+  } catch (e) {
+    console.warn("[CycleIQ] Could not save result:", e);
+  }
+}
+
+function getAllResults() {
+  try {
+    return JSON.parse(localStorage.getItem("cycleiq_results") || "[]");
+  } catch {
+    return [];
+  }
+}
+
+// ════════════════════════════════════════════════════════
+//  CAMERA
+// ════════════════════════════════════════════════════════
+
 async function startCamera() {
   try {
     stream = await navigator.mediaDevices.getUserMedia({
@@ -76,82 +267,71 @@ function stopCamera() {
   if (animFrame) { cancelAnimationFrame(animFrame); animFrame = null; }
 }
 
-// ── Main loop ────────────────────────────────────────────
+// ════════════════════════════════════════════════════════
+//  MAIN LOOP
+// ════════════════════════════════════════════════════════
+
 function tick() {
   animFrame = requestAnimationFrame(tick);
   if (resultShowing || analysing) return;
-
-  // Run alignment check every 3rd frame (matches scanner.py behaviour)
-  if (photoBlob === null && frameCount % 3 === 0) {
-    checkAlignment();
-  }
+  if (photoBlob === null && frameCount % 3 === 0) checkAlignment();
   frameCount++;
 }
 
-// ── Alignment check (mirrors scanner.py check_alignment logic) ──
+// ════════════════════════════════════════════════════════
+//  LIVE ALIGNMENT CHECK (every 3rd frame, lightweight)
+// ════════════════════════════════════════════════════════
+
 function checkAlignment() {
   if (photoBlob !== null) {
-    // gallery photo — always aligned
     setAligned(true, "Photo loaded: tap camera to analyse");
     return;
   }
-
   if (!stream || !video.videoWidth) {
     setAligned(false, "Fit the whole cassette in the outline");
     return;
   }
-
-  // Grab a frame and do basic checks in the browser.
-  // Full ML alignment (cassette extraction) runs server-side on capture.
-  // Here we do the lightweight checks scanner.py runs every 3rd frame:
-  //   • video is live
-  //   • frame is not all-black (camera not ready)
-  //   • frame is not over-exposed
 
   overlayCanvas.width  = video.videoWidth;
   overlayCanvas.height = video.videoHeight;
   ctx.drawImage(video, 0, 0);
 
   const w = overlayCanvas.width, h = overlayCanvas.height;
-
-  // Sample the guide region centre (middle 40 % of frame)
   const sx = Math.floor(w * 0.30), sy = Math.floor(h * 0.20);
   const sw = Math.floor(w * 0.40), sh = Math.floor(h * 0.60);
+
   let data;
   try { data = ctx.getImageData(sx, sy, sw, sh).data; }
   catch (e) { setAligned(false, "Fit the whole cassette in the outline"); return; }
 
-  let total = 0;
-  const step = 4 * 8; // sample every 8th pixel
-  let count  = 0;
+  // Brightness
+  let total = 0, count = 0;
+  const step = 4 * 8;
   for (let i = 0; i < data.length; i += step) {
     total += (data[i] + data[i+1] + data[i+2]) / 3;
     count++;
   }
   const brightness = count > 0 ? total / count : 0;
 
-  if (brightness < 15) {
-    setAligned(false, "Too dark — improve lighting or enable flash");
-    return;
-  }
-  if (brightness > 245) {
-    setAligned(false, "Too bright — reduce lighting");
-    return;
-  }
+  if (brightness < 15) { setAligned(false, "Too dark — improve lighting or enable flash"); return; }
+  if (brightness > 245) { setAligned(false, "Too bright — reduce lighting"); return; }
 
-  // Blur estimate via variance of luminance
-  let mean = brightness, variance = 0;
+  // Blur (variance of luminance)
+  let variance = 0;
   for (let i = 0; i < data.length; i += step) {
     const lum = (data[i] + data[i+1] + data[i+2]) / 3;
-    variance += (lum - mean) * (lum - mean);
+    variance += (lum - brightness) * (lum - brightness);
   }
   variance /= count;
-  if (variance < 50) {
-    setAligned(false, "Image too blurry — hold the camera steady");
-    return;
-  }
+  if (variance < 50) { setAligned(false, "Image too blurry — hold the camera steady"); return; }
 
-  // Passed all lightweight checks → increment hits
+  // Background check
+  let whitePx = 0;
+  for (let i = 0; i < data.length; i += step) {
+    if ((data[i] + data[i+1] + data[i+2]) / 3 > 160) whitePx++;
+  }
+  if (whitePx / count < 0.25) { setAligned(false, "Too much background — move closer"); return; }
+
   hits++;
   if (hits >= HOLD_FRAMES) {
     setAligned(true, "Ready to capture");
@@ -163,44 +343,94 @@ function checkAlignment() {
 function setAligned(ok, hint) {
   if (!ok) hits = 0;
   aligned = ok;
-
   guideOutline.classList.toggle("aligned", ok);
   ghostCassette.classList.toggle("hidden", ok);
-
   statusIcon.classList.toggle("ok", ok);
-  iconCheck.style.display  = ok ? "block" : "none";
-  iconWarn.style.display   = ok ? "none"  : "block";
-
+  iconCheck.style.display = ok ? "block" : "none";
+  iconWarn.style.display  = ok ? "none"  : "block";
   statusTitle.textContent = ok ? "Perfect Alignment!" : "Align the cassette";
   statusTitle.classList.toggle("ok", ok);
   statusSub.textContent   = hint || (ok ? "Ready to capture" : "Fit it inside the outline");
 }
 
-// ── Capture ─────────────────────────────────────────────
+// ════════════════════════════════════════════════════════
+//  CAPTURE — full pipeline
+// ════════════════════════════════════════════════════════
+
 async function capture() {
   if (resultShowing || analysing) return;
 
-  // If neither aligned nor gallery photo
   if (!aligned && photoBlob === null) {
     notify("Align the cassette first");
     return;
   }
 
-  let blob;
-  if (photoBlob !== null) {
-    blob = photoBlob;
-  } else {
-    blob = await frameToBlob();
-  }
-
   analysing = true;
   analysingOverlay.classList.add("show");
+  analysingLabel.textContent = "Checking image…";
   shutterBtn.classList.add("loading");
   shutterBtn.innerHTML = `<div class="spinner"></div>`;
 
   try {
+
+    let blob;
+
+    // ── A. Live camera path ──────────────────────────
+    if (photoBlob === null) {
+
+      // 1. Grab frame into a canvas
+      const captureCanvas = document.createElement("canvas");
+      captureCanvas.width  = video.videoWidth;
+      captureCanvas.height = video.videoHeight;
+      captureCanvas.getContext("2d").drawImage(video, 0, 0);
+
+      // 2. Run all pre-capture validation checks
+      analysingLabel.textContent = "Checking strip…";
+      const check = validateFrame(captureCanvas);
+
+      if (!check.ok) {
+        // Rejected — show reason, do NOT send to backend
+        notify(check.reason, 4);
+        setAligned(false, check.reason);
+        hits = 0;
+        return;   // finally block still runs
+      }
+
+      // 3. Convert to JPEG blob
+      blob = await new Promise(resolve =>
+        captureCanvas.toBlob(b => resolve(b), "image/jpeg", 0.92)
+      );
+      if (!blob) { notify("Failed to capture — try again", 2); return; }
+
+    } else {
+      // ── B. Gallery photo path ──────────────────────
+      // For gallery photos run a lighter check (brightness + blur only)
+      analysingLabel.textContent = "Checking photo…";
+      const img = document.getElementById("gallery-preview");
+      if (img) {
+        const gc = document.createElement("canvas");
+        gc.width  = img.naturalWidth  || img.width;
+        gc.height = img.naturalHeight || img.height;
+        gc.getContext("2d").drawImage(img, 0, 0);
+        const check = validateFrame(gc);
+        if (!check.ok) {
+          notify(check.reason, 4);
+          return;
+        }
+      }
+      blob = photoBlob;
+    }
+
+    // 4. Send to ml-service
+    analysingLabel.textContent = "Analysing…";
     const result = await analyseImage(blob, currentTest);
+
+    // 5. Store result locally regardless of VALID/INVALID
+    saveResult(currentTest, result);
+
+    // 6. Show result card
     showResult(result);
+
   } catch (e) {
     notify("Analysis failed — check your connection and try again", 3);
     console.error("Analysis error:", e);
@@ -217,17 +447,10 @@ async function capture() {
   }
 }
 
-function frameToBlob() {
-  return new Promise(resolve => {
-    const c = document.createElement("canvas");
-    c.width  = video.videoWidth;
-    c.height = video.videoHeight;
-    c.getContext("2d").drawImage(video, 0, 0);
-    c.toBlob(resolve, "image/jpeg", 0.92);
-  });
-}
+// ════════════════════════════════════════════════════════
+//  API
+// ════════════════════════════════════════════════════════
 
-// ── API call to ml-service ───────────────────────────────
 async function analyseImage(blob, hormoneType) {
   const form = new FormData();
   form.append("file", blob, "scan.jpg");
@@ -245,20 +468,21 @@ async function analyseImage(blob, hormoneType) {
   return res.json();
 }
 
-// ── Show result (mirrors scanner.py result_card) ─────────
+// ════════════════════════════════════════════════════════
+//  RESULT CARD
+// ════════════════════════════════════════════════════════
+
 function showResult(result) {
   resultShowing = true;
   resultTestLbl.textContent = `${currentTest} test result`;
 
   if (result.test_result !== "VALID") {
-    // INVALID path
     resultValue.textContent = "Invalid — please retake";
     resultValue.className   = "result-value invalid";
-
     const messages = {
-      "IMAGE_QUALITY_FAILED": "Image too dark, bright or blurry",
-      "NO_CONTROL_LINE":      "No control line found",
-      "LINES_UNREADABLE":     "Lines could not be read",
+      "IMAGE_QUALITY_FAILED":        "Image too dark, bright or blurry",
+      "NO_CONTROL_LINE":             "No control line found",
+      "LINES_UNREADABLE":            "Lines could not be read",
       "THREE_LINE_DETECTION_FAILED": "Could not detect all C, R, T lines",
     };
     resultRange.textContent = messages[result.error_type] || "The photo could not be analysed";
@@ -269,9 +493,13 @@ function showResult(result) {
       resultValue.textContent = "Not Detected";
       resultRange.textContent = "";
     } else {
-      const shown = (result.hormone_range === ">80" && level >= 80) ? "> 80" : level.toFixed(1).replace(/\.0$/, "");
+      const shown = (result.hormone_range === ">80" && level >= 80)
+        ? "> 80"
+        : level.toFixed(1).replace(/\.0$/, "");
       resultValue.textContent = `${shown} mIU/mL`;
-      resultRange.textContent = result.hormone_range ? `Nearest colour band: ${result.hormone_range}` : "";
+      resultRange.textContent = result.hormone_range
+        ? `Nearest colour band: ${result.hormone_range}`
+        : "";
     }
   }
 
@@ -287,9 +515,12 @@ function hideResult() {
   setAligned(false, "Fit it inside the outline");
 }
 
-// ── Gallery ──────────────────────────────────────────────
+// ════════════════════════════════════════════════════════
+//  GALLERY
+// ════════════════════════════════════════════════════════
+
 function openGallery() {
-  if (photoBlob !== null) { hideResult(); return; }
+  if (photoBlob !== null) { hideResult(); clearGalleryPreview(); return; }
   galleryInput.click();
 }
 
@@ -298,11 +529,9 @@ galleryInput.addEventListener("change", e => {
   if (!file) return;
   hideResult();
   photoBlob = file;
-  // Show photo in video area
   const url = URL.createObjectURL(file);
   video.pause();
   video.style.display = "none";
-  // Use an img element to display the photo
   let previewImg = document.getElementById("gallery-preview");
   if (!previewImg) {
     previewImg = document.createElement("img");
@@ -323,7 +552,34 @@ function clearGalleryPreview() {
   if (stream) video.play();
 }
 
-// ── Toast ────────────────────────────────────────────────
+// ════════════════════════════════════════════════════════
+//  TORCH
+// ════════════════════════════════════════════════════════
+
+function toggleFlash() {
+  flashOn = !flashOn;
+  document.getElementById("btn-flash").classList.toggle("flash-on", flashOn);
+
+  if (stream) {
+    const track = stream.getVideoTracks()[0];
+    if (track) {
+      const caps = track.getCapabilities ? track.getCapabilities() : {};
+      if (caps.torch) {
+        track.applyConstraints({ advanced: [{ torch: flashOn }] })
+          .then(() => { video.style.filter = ""; })
+          .catch(() => { video.style.filter = flashOn ? "brightness(1.5) contrast(1.1)" : ""; });
+        return;
+      }
+    }
+  }
+  video.style.filter = flashOn ? "brightness(1.5) contrast(1.1)" : "";
+  if (flashOn) notify("No torch on this device — brightness boosted", 2);
+}
+
+// ════════════════════════════════════════════════════════
+//  TOAST
+// ════════════════════════════════════════════════════════
+
 function notify(text, seconds = 2.5) {
   toast.textContent = text;
   toast.classList.add("show");
@@ -331,21 +587,16 @@ function notify(text, seconds = 2.5) {
   toastTimer = setTimeout(() => toast.classList.remove("show"), seconds * 1000);
 }
 
-// ── UI state helpers ─────────────────────────────────────
+// ════════════════════════════════════════════════════════
+//  UI HELPERS
+// ════════════════════════════════════════════════════════
+
 function updateTestUI() {
-  testPill.textContent = `${currentTest} Test`;
+  testPill.textContent  = `${currentTest} Test`;
   bannerSub.textContent = currentTest === "LH"
     ? "Keep C, R, T on the left and LH Test on the right"
     : "Keep C, R, T on the left and FSH Test on the right";
   ghostImg.src = `assets/cassette_${currentTest.toLowerCase()}.png`;
-}
-
-function toggleFlash() {
-  // Browsers don't expose torch on most devices via getUserMedia constraints
-  // We simulate flash by boosting the video brightness via CSS filter
-  flashOn = !flashOn;
-  document.getElementById("btn-flash").classList.toggle("flash-on", flashOn);
-  video.style.filter = flashOn ? "brightness(1.3) contrast(1.1)" : "";
 }
 
 function switchTest() {
@@ -360,7 +611,6 @@ function goBack() {
     hideResult();
     clearGalleryPreview();
   } else {
-    // go to home / close — navigate back if possible
     if (history.length > 1) history.back();
   }
 }
@@ -375,7 +625,10 @@ function hideHelp() {
   document.getElementById("screen-scanner").classList.add("active");
 }
 
-// ── Event listeners ──────────────────────────────────────
+// ════════════════════════════════════════════════════════
+//  EVENT LISTENERS
+// ════════════════════════════════════════════════════════
+
 document.getElementById("btn-back").addEventListener("click", goBack);
 document.getElementById("btn-flash").addEventListener("click", toggleFlash);
 document.getElementById("btn-capture").addEventListener("click", capture);
@@ -384,19 +637,23 @@ document.getElementById("btn-help").addEventListener("click", showHelp);
 document.getElementById("btn-help-back").addEventListener("click", hideHelp);
 document.getElementById("btn-switch").addEventListener("click", switchTest);
 
-// Tap result card to reset
 resultCard.addEventListener("click", () => {
   hideResult();
   clearGalleryPreview();
 });
 
-// Keyboard shortcuts (matches scanner.py)
 document.addEventListener("keydown", e => {
-  if (e.code === "Space")  { e.preventDefault(); capture(); }
-  if (e.key  === "t" || e.key === "T") switchTest();
-  if (e.key  === "Escape") goBack();
+  if (e.code === "Space")                  { e.preventDefault(); capture(); }
+  if (e.key  === "t" || e.key === "T")     switchTest();
+  if (e.key  === "Escape")                 goBack();
 });
 
-// ── Init ─────────────────────────────────────────────────
+// ════════════════════════════════════════════════════════
+//  INIT
+// ════════════════════════════════════════════════════════
+
 updateTestUI();
 startCamera();
+
+// Expose history for debugging in browser console
+window.getCycleIQResults = getAllResults;
