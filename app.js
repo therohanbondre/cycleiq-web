@@ -244,8 +244,168 @@ function getAllResults() {
 }
 
 // ════════════════════════════════════════════════════════
-//  CAMERA
+//  SCANNING LINE
+//  Sweeps top→bottom while aligned=true.
+//  Samples the frame at each position and validates data.
+//  Auto-captures when line reaches bottom AND all checks pass.
+//  Resets and shows red line if any check fails mid-scan.
 // ════════════════════════════════════════════════════════
+
+const scanLineWrap  = document.getElementById("scan-line-wrap");
+const scanLineEl    = document.getElementById("scan-line");
+const scanProgress  = document.getElementById("scan-progress");
+
+// Scanning state
+let scanning       = false;   // true while sweep is in progress
+let scanY          = 0;       // current line position 0–1 (fraction of guide height)
+let scanPassed     = false;   // did ALL checks pass on this sweep?
+let scanRAF        = null;    // requestAnimationFrame handle for scan loop
+let scanLastTime   = 0;
+
+const SCAN_DURATION_MS = 1800;  // full top→bottom sweep takes 1.8 seconds
+
+function startScanLine() {
+  if (scanning || analysing || resultShowing) return;
+  scanning     = true;
+  scanY        = 0;
+  scanPassed   = false;
+  scanLastTime = performance.now();
+
+  scanLineWrap.classList.add("active");
+  scanLineWrap.classList.remove("fail");
+  scanProgress.classList.add("show");
+  scanProgress.textContent = "SCANNING…";
+  scanLineEl.style.top = "0%";
+
+  scanRAF = requestAnimationFrame(scanStep);
+}
+
+function stopScanLine(success) {
+  scanning = false;
+  if (scanRAF) { cancelAnimationFrame(scanRAF); scanRAF = null; }
+
+  if (success) {
+    // Flash green then hide
+    scanLineWrap.classList.remove("fail");
+    scanProgress.textContent = "✓ CAPTURED";
+    setTimeout(() => {
+      scanLineWrap.classList.remove("active");
+      scanProgress.classList.remove("show");
+    }, 600);
+  } else {
+    // Flash red briefly then reset
+    scanLineWrap.classList.add("fail");
+    scanProgress.textContent = "✗ RETRY";
+    setTimeout(() => {
+      scanLineWrap.classList.remove("active", "fail");
+      scanProgress.classList.remove("show");
+    }, 900);
+  }
+}
+
+function scanStep(now) {
+  if (!scanning) return;
+
+  const elapsed = now - scanLastTime;
+  scanLastTime  = now;
+  scanY = Math.min(scanY + elapsed / SCAN_DURATION_MS, 1.0);
+
+  // Move the line
+  scanLineEl.style.top = `${scanY * 100}%`;
+
+  // Sample the frame at the current scan line position and validate
+  // We validate at 3 key points: 25%, 55%, 85% of the sweep
+  if (!scanPassed) {
+    const checkPoints = [0.25, 0.55, 0.85];
+    for (const cp of checkPoints) {
+      if (Math.abs(scanY - cp) < 0.03) {
+        const check = validateCurrentFrame();
+        if (!check.ok) {
+          // Validation failed — stop, show reason, reset
+          stopScanLine(false);
+          notify(check.reason, 3);
+          setAligned(false, check.reason);
+          hits = 0;
+          return;
+        }
+        // Passed this checkpoint
+        const pct = Math.round(cp * 100);
+        scanProgress.textContent = `SCANNING… ${pct}%`;
+      }
+    }
+  }
+
+  if (scanY >= 1.0) {
+    // Line reached bottom — do final full validation then capture
+    const finalCheck = validateCurrentFrame();
+    if (!finalCheck.ok) {
+      stopScanLine(false);
+      notify(finalCheck.reason, 3);
+      setAligned(false, finalCheck.reason);
+      hits = 0;
+      return;
+    }
+    // All checks passed — capture
+    scanPassed = true;
+    stopScanLine(true);
+    executeCaptureAndAnalyse();
+    return;
+  }
+
+  scanRAF = requestAnimationFrame(scanStep);
+}
+
+/** Grab current video frame into a canvas and run validateFrame on it */
+function validateCurrentFrame() {
+  if (!video.videoWidth) return { ok: false, reason: "Camera not ready" };
+  const c = document.createElement("canvas");
+  c.width  = video.videoWidth;
+  c.height = video.videoHeight;
+  c.getContext("2d").drawImage(video, 0, 0);
+  return validateFrame(c);
+}
+
+/** Called by scan line when sweep completes successfully */
+async function executeCaptureAndAnalyse() {
+  if (analysing) return;
+
+  analysing = true;
+  analysingOverlay.classList.add("show");
+  analysingLabel.textContent = "Analysing…";
+  shutterBtn.classList.add("loading");
+  shutterBtn.innerHTML = `<div class="spinner"></div>`;
+
+  try {
+    // Grab a fresh frame for the actual send
+    const captureCanvas = document.createElement("canvas");
+    captureCanvas.width  = video.videoWidth;
+    captureCanvas.height = video.videoHeight;
+    captureCanvas.getContext("2d").drawImage(video, 0, 0);
+
+    const blob = await new Promise(resolve =>
+      captureCanvas.toBlob(b => resolve(b), "image/jpeg", 0.92)
+    );
+    if (!blob) { notify("Failed to capture — try again", 2); return; }
+
+    const result = await analyseImage(blob, currentTest);
+    saveResult(currentTest, result);
+    showResult(result);
+
+  } catch (e) {
+    notify("Analysis failed — check your connection and try again", 3);
+    console.error("Analysis error:", e);
+  } finally {
+    analysing = false;
+    analysingOverlay.classList.remove("show");
+    shutterBtn.classList.remove("loading");
+    shutterBtn.innerHTML = `
+      <svg viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2">
+        <rect x="2" y="6" width="20" height="14" rx="3"/>
+        <circle cx="12" cy="13" r="3"/>
+        <path d="M9 6V5a1 1 0 011-1h4a1 1 0 011 1v1"/>
+      </svg>`;
+  }
+}
 
 async function startCamera() {
   try {
@@ -341,7 +501,11 @@ function checkAlignment() {
 }
 
 function setAligned(ok, hint) {
-  if (!ok) hits = 0;
+  if (!ok) {
+    hits = 0;
+    // Stop any active scan if alignment is lost
+    if (scanning) stopScanLine(false);
+  }
   aligned = ok;
   guideOutline.classList.toggle("aligned", ok);
   ghostCassette.classList.toggle("hidden", ok);
@@ -351,61 +515,29 @@ function setAligned(ok, hint) {
   statusTitle.textContent = ok ? "Perfect Alignment!" : "Align the cassette";
   statusTitle.classList.toggle("ok", ok);
   statusSub.textContent   = hint || (ok ? "Ready to capture" : "Fit it inside the outline");
+
+  // Auto-start scan line when alignment is first achieved
+  if (ok && !scanning && !analysing && !resultShowing && photoBlob === null) {
+    startScanLine();
+  }
 }
 
 // ════════════════════════════════════════════════════════
-//  CAPTURE — full pipeline
+//  CAPTURE — triggers scan line or direct gallery analyse
 // ════════════════════════════════════════════════════════
 
 async function capture() {
   if (resultShowing || analysing) return;
 
-  if (!aligned && photoBlob === null) {
-    notify("Align the cassette first");
-    return;
-  }
+  // Gallery photo path — no scan line needed, run checks directly
+  if (photoBlob !== null) {
+    analysing = true;
+    analysingOverlay.classList.add("show");
+    analysingLabel.textContent = "Checking photo…";
+    shutterBtn.classList.add("loading");
+    shutterBtn.innerHTML = `<div class="spinner"></div>`;
 
-  analysing = true;
-  analysingOverlay.classList.add("show");
-  analysingLabel.textContent = "Checking image…";
-  shutterBtn.classList.add("loading");
-  shutterBtn.innerHTML = `<div class="spinner"></div>`;
-
-  try {
-
-    let blob;
-
-    // ── A. Live camera path ──────────────────────────
-    if (photoBlob === null) {
-
-      // 1. Grab frame into a canvas
-      const captureCanvas = document.createElement("canvas");
-      captureCanvas.width  = video.videoWidth;
-      captureCanvas.height = video.videoHeight;
-      captureCanvas.getContext("2d").drawImage(video, 0, 0);
-
-      // 2. Run all pre-capture validation checks
-      analysingLabel.textContent = "Checking strip…";
-      const check = validateFrame(captureCanvas);
-
-      if (!check.ok) {
-        // Rejected — show reason, do NOT send to backend
-        notify(check.reason, 4);
-        setAligned(false, check.reason);
-        hits = 0;
-        return;   // finally block still runs
-      }
-
-      // 3. Convert to JPEG blob
-      blob = await new Promise(resolve =>
-        captureCanvas.toBlob(b => resolve(b), "image/jpeg", 0.92)
-      );
-      if (!blob) { notify("Failed to capture — try again", 2); return; }
-
-    } else {
-      // ── B. Gallery photo path ──────────────────────
-      // For gallery photos run a lighter check (brightness + blur only)
-      analysingLabel.textContent = "Checking photo…";
+    try {
       const img = document.getElementById("gallery-preview");
       if (img) {
         const gc = document.createElement("canvas");
@@ -413,37 +545,43 @@ async function capture() {
         gc.height = img.naturalHeight || img.height;
         gc.getContext("2d").drawImage(img, 0, 0);
         const check = validateFrame(gc);
-        if (!check.ok) {
-          notify(check.reason, 4);
-          return;
-        }
+        if (!check.ok) { notify(check.reason, 4); return; }
       }
-      blob = photoBlob;
+
+      analysingLabel.textContent = "Analysing…";
+      const result = await analyseImage(photoBlob, currentTest);
+      saveResult(currentTest, result);
+      showResult(result);
+
+    } catch (e) {
+      notify("Analysis failed — check your connection and try again", 3);
+      console.error("Analysis error:", e);
+    } finally {
+      analysing = false;
+      analysingOverlay.classList.remove("show");
+      shutterBtn.classList.remove("loading");
+      shutterBtn.innerHTML = `
+        <svg viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2">
+          <rect x="2" y="6" width="20" height="14" rx="3"/>
+          <circle cx="12" cy="13" r="3"/>
+          <path d="M9 6V5a1 1 0 011-1h4a1 1 0 011 1v1"/>
+        </svg>`;
     }
+    return;
+  }
 
-    // 4. Send to ml-service
-    analysingLabel.textContent = "Analysing…";
-    const result = await analyseImage(blob, currentTest);
+  // Live camera path — start / restart the scan line
+  if (!aligned) {
+    notify("Align the cassette first");
+    return;
+  }
 
-    // 5. Store result locally regardless of VALID/INVALID
-    saveResult(currentTest, result);
-
-    // 6. Show result card
-    showResult(result);
-
-  } catch (e) {
-    notify("Analysis failed — check your connection and try again", 3);
-    console.error("Analysis error:", e);
-  } finally {
-    analysing = false;
-    analysingOverlay.classList.remove("show");
-    shutterBtn.classList.remove("loading");
-    shutterBtn.innerHTML = `
-      <svg viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2">
-        <rect x="2" y="6" width="20" height="14" rx="3"/>
-        <circle cx="12" cy="13" r="3"/>
-        <path d="M9 6V5a1 1 0 011-1h4a1 1 0 011 1v1"/>
-      </svg>`;
+  if (scanning) {
+    // Already scanning — tap again restarts
+    stopScanLine(false);
+    setTimeout(() => startScanLine(), 300);
+  } else {
+    startScanLine();
   }
 }
 
@@ -512,6 +650,10 @@ function hideResult() {
   photoBlob = null;
   hits = 0;
   frameCount = 0;
+  scanning = false;
+  if (scanRAF) { cancelAnimationFrame(scanRAF); scanRAF = null; }
+  scanLineWrap.classList.remove("active", "fail");
+  scanProgress.classList.remove("show");
   setAligned(false, "Fit it inside the outline");
 }
 
