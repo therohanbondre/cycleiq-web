@@ -481,3 +481,12 @@ html, body {
   background: linear-gradient(to bottom, rgba(255,70,70,0.12) 0%, transparent 100%);
 }
 .scan-progress.fail-text { color: #ff6060; border-color: rgba(255,70,70,0.4); }
+
+/* ── LH interpretation line ── */
+.result-interpret {
+  font-size: 0.82rem;
+  font-weight: 600;
+  text-align: center;
+  margin: 4px 0;
+  min-height: 1.2em;
+}

@@ -12,7 +12,7 @@
 
 // ── Config ───────────────────────────────────────────────
 const API_BASE    = window.CYCLEIQ_API_URL || "https://your-ml-service.onrender.com";
-const HOLD_FRAMES = 3;   // consecutive good frames before "Perfect Alignment"
+const HOLD_FRAMES = 2;   // consecutive good frames before "Perfect Alignment"
 
 // ── State ────────────────────────────────────────────────
 let currentTest   = "LH";
@@ -369,7 +369,12 @@ function tick() {
 }
 
 // ════════════════════════════════════════════════════════
-//  LIVE ALIGNMENT CHECK (every 3rd frame, lightweight)
+//  LIVE ALIGNMENT CHECK (every 3rd frame)
+//  Requirements before "Perfect Alignment":
+//   1. Brightness OK (not too dark / too bright)
+//   2. Not blurry
+//   3. All 4 corners of the strip visible inside the guide
+//   4. LH / FSH label detected on the right side of the strip
 // ════════════════════════════════════════════════════════
 
 function checkAlignment() {
@@ -382,46 +387,142 @@ function checkAlignment() {
     return;
   }
 
+  // Draw full frame to canvas
   overlayCanvas.width  = video.videoWidth;
   overlayCanvas.height = video.videoHeight;
   ctx.drawImage(video, 0, 0);
 
-  const w = overlayCanvas.width, h = overlayCanvas.height;
-  const sx = Math.floor(w * 0.30), sy = Math.floor(h * 0.20);
-  const sw = Math.floor(w * 0.40), sh = Math.floor(h * 0.60);
+  const W = overlayCanvas.width;
+  const H = overlayCanvas.height;
 
-  let data;
-  try { data = ctx.getImageData(sx, sy, sw, sh).data; }
+  // ── Guide region: centre 40% wide × 70% tall ──────────
+  const gx = Math.floor(W * 0.30);
+  const gy = Math.floor(H * 0.15);
+  const gw = Math.floor(W * 0.40);
+  const gh = Math.floor(H * 0.70);
+
+  let guideData;
+  try { guideData = ctx.getImageData(gx, gy, gw, gh).data; }
   catch (e) { setAligned(false, "Fit the whole cassette in the outline"); return; }
 
-  // Brightness
-  let total = 0, count = 0;
   const step = 4 * 8;
-  for (let i = 0; i < data.length; i += step) {
-    total += (data[i] + data[i+1] + data[i+2]) / 3;
+  let total = 0, count = 0;
+  for (let i = 0; i < guideData.length; i += step) {
+    total += (guideData[i] + guideData[i+1] + guideData[i+2]) / 3;
     count++;
   }
   const brightness = count > 0 ? total / count : 0;
 
-  if (brightness < 15) { setAligned(false, "Too dark — improve lighting or enable flash"); return; }
-  if (brightness > 245) { setAligned(false, "Too bright — reduce lighting"); return; }
+  // ── 1. BRIGHTNESS ────────────────────────────────────
+  if (brightness < 15) {
+    hits = Math.max(0, hits - 1);
+    setAligned(false, "Too dark — improve lighting or enable flash");
+    return;
+  }
+  if (brightness > 248) {
+    hits = Math.max(0, hits - 1);
+    setAligned(false, "Too bright — reduce lighting");
+    return;
+  }
 
-  // Blur (variance of luminance) — only reject completely flat frames
+  // ── 2. BLUR ──────────────────────────────────────────
   let variance = 0;
-  for (let i = 0; i < data.length; i += step) {
-    const lum = (data[i] + data[i+1] + data[i+2]) / 3;
+  for (let i = 0; i < guideData.length; i += step) {
+    const lum = (guideData[i] + guideData[i+1] + guideData[i+2]) / 3;
     variance += (lum - brightness) * (lum - brightness);
   }
   variance /= count;
-  if (variance < 8) { setAligned(false, "Image too blurry — hold the camera steady"); return; }
-
-  // Background check — only reject if frame is almost entirely dark
-  let whitePx = 0;
-  for (let i = 0; i < data.length; i += step) {
-    if ((data[i] + data[i+1] + data[i+2]) / 3 > 100) whitePx++;
+  if (variance < 8) {
+    hits = Math.max(0, hits - 1);
+    setAligned(false, "Image too blurry — hold the camera steady");
+    return;
   }
-  if (whitePx / count < 0.10) { setAligned(false, "Too much background — move closer"); return; }
 
+  // ── 3. ALL 4 CORNERS VISIBLE ─────────────────────────
+  // The cassette is white/bright. Check that all 4 corner regions
+  // of the guide area contain bright pixels (cassette plastic).
+  // Corner regions = 15% of guide width/height from each corner.
+  const cornerW = Math.floor(gw * 0.15);
+  const cornerH = Math.floor(gh * 0.15);
+
+  function cornerBrightness(cx, cy) {
+    // cx, cy are relative to guide region (gx, gy)
+    let s = 0, n = 0;
+    const absX = gx + cx;
+    const absY = gy + cy;
+    try {
+      const d = ctx.getImageData(absX, absY, cornerW, cornerH).data;
+      for (let i = 0; i < d.length; i += 4 * 4) {
+        s += (d[i] + d[i+1] + d[i+2]) / 3;
+        n++;
+      }
+    } catch (e) { return 0; }
+    return n > 0 ? s / n : 0;
+  }
+
+  const topLeft     = cornerBrightness(0,          0);
+  const topRight    = cornerBrightness(gw - cornerW, 0);
+  const bottomLeft  = cornerBrightness(0,          gh - cornerH);
+  const bottomRight = cornerBrightness(gw - cornerW, gh - cornerH);
+
+  // All 4 corners must have brightness > 80 (white cassette plastic)
+  const CORNER_THRESHOLD = 80;
+  const cornersVisible =
+    topLeft     > CORNER_THRESHOLD &&
+    topRight    > CORNER_THRESHOLD &&
+    bottomLeft  > CORNER_THRESHOLD &&
+    bottomRight > CORNER_THRESHOLD;
+
+  if (!cornersVisible) {
+    hits = Math.max(0, hits - 1);
+    // Tell user which corner is missing
+    if (topLeft < CORNER_THRESHOLD)     { setAligned(false, "Top-left corner not visible — adjust position"); return; }
+    if (topRight < CORNER_THRESHOLD)    { setAligned(false, "Top-right corner not visible — adjust position"); return; }
+    if (bottomLeft < CORNER_THRESHOLD)  { setAligned(false, "Bottom-left corner not visible — adjust position"); return; }
+    if (bottomRight < CORNER_THRESHOLD) { setAligned(false, "Bottom-right corner not visible — adjust position"); return; }
+    setAligned(false, "All 4 corners must be visible inside the outline");
+    return;
+  }
+
+  // ── 4. LH / FSH LABEL VISIBLE ON RIGHT SIDE ─────────
+  // The label "LH Test" or "FSH Test" is printed on the right side
+  // of the strip in dark ink on white plastic.
+  // We detect it by checking that the right-centre strip region
+  // has sufficient contrast (dark text on white background).
+  // Right 20% of guide, centre 40% vertically.
+  const labelX = gx + Math.floor(gw * 0.78);
+  const labelY = gy + Math.floor(gh * 0.30);
+  const labelW = Math.floor(gw * 0.18);
+  const labelH = Math.floor(gh * 0.40);
+
+  let labelBrightness = 0, labelVariance = 0, labelN = 0;
+  try {
+    const ld = ctx.getImageData(labelX, labelY, labelW, labelH).data;
+    for (let i = 0; i < ld.length; i += 4 * 4) {
+      const lum = (ld[i] + ld[i+1] + ld[i+2]) / 3;
+      labelBrightness += lum;
+      labelN++;
+    }
+    labelBrightness /= labelN;
+    for (let i = 0; i < ld.length; i += 4 * 4) {
+      const lum = (ld[i] + ld[i+1] + ld[i+2]) / 3;
+      labelVariance += (lum - labelBrightness) * (lum - labelBrightness);
+    }
+    labelVariance /= labelN;
+  } catch (e) { labelVariance = 999; }
+
+  // Label region must have:
+  // - white background (brightness > 100)
+  // - dark text visible (variance > 80 — text creates contrast)
+  const labelVisible = labelBrightness > 100 && labelVariance > 80;
+
+  if (!labelVisible) {
+    hits = Math.max(0, hits - 1);
+    setAligned(false, `${currentTest} label not visible — keep label on the right`);
+    return;
+  }
+
+  // ── ALL CHECKS PASSED ────────────────────────────────
   hits++;
   if (hits >= HOLD_FRAMES) {
     setAligned(true, "Ready to capture");
@@ -431,11 +532,11 @@ function checkAlignment() {
 }
 
 function setAligned(ok, hint) {
-  if (!ok) {
-    hits = 0;
-    // Stop any active scan if alignment is lost
-    if (scanning) stopScanLine(false);
+  if (!ok && hits > 0) {
+    hits = Math.max(0, hits - 1); // decay slowly instead of hard reset
   }
+  if (!ok && scanning) stopScanLine(false);
+
   aligned = ok;
   guideOutline.classList.toggle("aligned", ok);
   ghostCassette.classList.toggle("hidden", ok);
@@ -549,25 +650,53 @@ function showResult(result) {
     resultValue.className   = "result-value invalid";
     const messages = {
       "IMAGE_QUALITY_FAILED":        "Image too dark, bright or blurry",
-      "NO_CONTROL_LINE":             "No control line found",
-      "LINES_UNREADABLE":            "Lines could not be read",
-      "THREE_LINE_DETECTION_FAILED": "Could not detect all C, R, T lines",
+      "NO_CONTROL_LINE":             "No control line found — check the strip",
+      "LINES_UNREADABLE":            "Lines could not be read — retake in better light",
+      "THREE_LINE_DETECTION_FAILED": "Could not detect C, R, T lines — hold strip flat",
+      "ANALYSIS_FAILED":             "Analysis failed — try again",
     };
     resultRange.textContent = messages[result.error_type] || "The photo could not be analysed";
   } else {
     resultValue.className = "result-value";
     const level = result.hormone_level;
+
     if (level === null || level === undefined) {
+      // LH not detected — T line too faint
       resultValue.textContent = "Not Detected";
-      resultRange.textContent = "";
+      resultValue.style.color = "white";
+      resultRange.textContent = currentTest === "LH"
+        ? "LH level too low to measure"
+        : "FSH level too low to measure";
     } else {
+      // Show level
       const shown = (result.hormone_range === ">80" && level >= 80)
         ? "> 80"
         : level.toFixed(1).replace(/\.0$/, "");
       resultValue.textContent = `${shown} mIU/mL`;
+      resultValue.style.color = "white";
       resultRange.textContent = result.hormone_range
-        ? `Nearest colour band: ${result.hormone_range}`
+        ? `Colour band: ${result.hormone_range} mIU/mL`
         : "";
+
+      // LH-specific interpretation
+      if (currentTest === "LH") {
+        const lhInterpret = document.getElementById("result-interpret");
+        if (lhInterpret) {
+          if (level >= 25 && level <= 40) {
+            lhInterpret.textContent = "⚡ LH Surge detected — ovulation likely in 24–36 hrs";
+            lhInterpret.style.color = "#69f596";
+          } else if (level > 40) {
+            lhInterpret.textContent = "⚡ High LH — ovulation may have occurred";
+            lhInterpret.style.color = "#ffc446";
+          } else if (level >= 10 && level < 25) {
+            lhInterpret.textContent = "LH rising — monitor daily";
+            lhInterpret.style.color = "#ffc446";
+          } else {
+            lhInterpret.textContent = "LH baseline — no surge detected";
+            lhInterpret.style.color = "rgba(255,255,255,0.7)";
+          }
+        }
+      }
     }
   }
 
