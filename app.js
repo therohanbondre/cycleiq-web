@@ -57,156 +57,83 @@ document.body.appendChild(analysingOverlay);
 const analysingLabel = document.getElementById("analysing-label");
 
 // ════════════════════════════════════════════════════════
-//  PRE-CAPTURE VALIDATION (all run on the captured frame)
+//  PRE-CAPTURE VALIDATION
+//  Only checks things that are truly catastrophic.
+//  Fine-grained analysis is done by the ml-service backend.
 // ════════════════════════════════════════════════════════
 
-/**
- * Run the full validation pipeline on a canvas.
- * Returns { ok: true } or { ok: false, reason: "..." }
- */
 function validateFrame(canvas) {
   const w = canvas.width;
   const h = canvas.height;
 
-  // Sample the centre 60% of the frame (guide region)
-  const cx = Math.floor(w * 0.20);
-  const cy = Math.floor(h * 0.20);
-  const cw = Math.floor(w * 0.60);
-  const ch = Math.floor(h * 0.60);
+  if (w < 10 || h < 10) return { ok: false, reason: "Image too small to analyse" };
 
-  // Guard — canvas too small
+  // Sample the centre 50% of the frame
+  const cx = Math.floor(w * 0.25);
+  const cy = Math.floor(h * 0.25);
+  const cw = Math.floor(w * 0.50);
+  const ch = Math.floor(h * 0.50);
+
   if (cw < 10 || ch < 10) return { ok: false, reason: "Image too small to analyse" };
 
-  const centreCtx = canvas.getContext("2d");
   let centre;
   try {
-    centre = centreCtx.getImageData(cx, cy, cw, ch).data;
+    centre = canvas.getContext("2d").getImageData(cx, cy, cw, ch).data;
   } catch (e) {
-    return { ok: false, reason: "Could not read image data — try again" };
+    return { ok: true }; // if we can't read pixels, let backend decide
   }
 
-  const SAMPLE = 4;   // sample every 4th pixel for performance
+  const SAMPLE = 8; // sample every 8th pixel — fast and accurate enough
 
-  // ── 1. BRIGHTNESS CHECK ─────────────────────────────
-  let totalBright = 0, nBright = 0;
+  // ── 1. BRIGHTNESS — only reject extreme cases ────────
+  let totalLum = 0, n = 0;
   for (let i = 0; i < centre.length; i += 4 * SAMPLE) {
-    totalBright += (centre[i] + centre[i+1] + centre[i+2]) / 3;
-    nBright++;
+    totalLum += (centre[i] + centre[i+1] + centre[i+2]) / 3;
+    n++;
   }
-  const brightness = nBright > 0 ? totalBright / nBright : 128;
+  const brightness = n > 0 ? totalLum / n : 128;
 
-  if (brightness < 20)  return { ok: false, reason: "Image too dark — improve lighting or enable flash" };
-  if (brightness > 248) return { ok: false, reason: "Image too bright — reduce lighting" };
+  console.log(`[Validate] brightness=${brightness.toFixed(1)}`);
 
-  // ── 2. BLUR CHECK (approximate Laplacian variance) ──
-  // For each sampled pixel compute |4p - N - S - E - W|
-  const px = (r, c) => {
-    const row = Math.min(Math.max(r, 0), ch - 1);
-    const col = Math.min(Math.max(c, 0), cw - 1);
-    const idx = (row * cw + col) * 4;
-    return (centre[idx] + centre[idx+1] + centre[idx+2]) / 3;
-  };
+  if (brightness < 15)  return { ok: false, reason: "Too dark — improve lighting or enable flash" };
+  if (brightness > 250) return { ok: false, reason: "Too bright — reduce lighting" };
 
-  let lapSum = 0, lapCount = 0;
-  for (let r = SAMPLE; r < ch - SAMPLE; r += SAMPLE) {
-    for (let c = SAMPLE; c < cw - SAMPLE; c += SAMPLE) {
-      const lap = Math.abs(4 * px(r, c) - px(r-SAMPLE, c) - px(r+SAMPLE, c) - px(r, c-SAMPLE) - px(r, c+SAMPLE));
-      lapSum += lap * lap;
-      lapCount++;
-    }
-  }
-  const lapVar = lapCount > 0 ? lapSum / lapCount : 999;
-  if (lapVar < 25) return { ok: false, reason: "Image too blurry — hold the camera steady" };
-
-  // ── 3. BACKGROUND CHECK ──────────────────────────────
-  let whitePx = 0, totalPx = 0;
+  // ── 2. BLUR — only reject completely blurry frames ───
+  // Use variance of luminance (simpler than Laplacian, more stable on phones)
+  let sumSq = 0;
   for (let i = 0; i < centre.length; i += 4 * SAMPLE) {
-    if ((centre[i] + centre[i+1] + centre[i+2]) / 3 > 160) whitePx++;
-    totalPx++;
+    const lum = (centre[i] + centre[i+1] + centre[i+2]) / 3;
+    sumSq += (lum - brightness) * (lum - brightness);
   }
-  if (totalPx > 0 && whitePx / totalPx < 0.25) {
-    return { ok: false, reason: "Too much background — move the cassette closer" };
-  }
+  const lumVariance = n > 0 ? sumSq / n : 999;
 
-  // ── 4. CRT LINE VISIBILITY CHECK ─────────────────────
-  const linePositions = currentTest === "FSH"
-    ? { C: 0.388, R: 0.455, T: 0.517 }
-    : { C: 0.390, R: 0.455, T: 0.520 };
+  console.log(`[Validate] lumVariance=${lumVariance.toFixed(1)}`);
 
-  const colStart = Math.floor(cw * 0.30);
-  const colEnd   = Math.floor(cw * 0.50);
-  const colCount = colEnd - colStart;
+  // Very low variance = completely flat = no detail at all = camera blocked or heavily blurred
+  if (lumVariance < 8) return { ok: false, reason: "Image too blurry — hold the camera steady" };
 
-  const rowAvg = (row) => {
-    const r = Math.min(Math.max(row, 0), ch - 1);
-    let s = 0;
-    for (let c = colStart; c < colEnd; c++) {
-      const idx = (r * cw + c) * 4;
-      s += (centre[idx] + centre[idx+1] + centre[idx+2]) / 3;
-    }
-    return colCount > 0 ? s / colCount : 128;
-  };
+  // ── 3. TILT CHECK — detect severely tilted strip ─────
+  // Sample top-third vs bottom-third brightness.
+  // A severely tilted strip creates a strong top/bottom imbalance.
+  const topData    = canvas.getContext("2d").getImageData(cx, cy,            cw, Math.floor(ch * 0.25)).data;
+  const bottomData = canvas.getContext("2d").getImageData(cx, cy + Math.floor(ch * 0.75), cw, Math.floor(ch * 0.25)).data;
 
-  const missing = [], unreadable = [];
-  for (const [label, frac] of Object.entries(linePositions)) {
-    const row     = Math.min(Math.max(Math.floor(frac * ch), 3), ch - 4);
-    const lineVal = rowAvg(row);
-    const paper   = (rowAvg(row - 3) + rowAvg(row + 3)) / 2;
-    const contrast = paper - lineVal;
+  let topSum = 0, topN = 0, botSum = 0, botN = 0;
+  for (let i = 0; i < topData.length;    i += 4 * SAMPLE) { topSum += (topData[i] + topData[i+1] + topData[i+2]) / 3; topN++; }
+  for (let i = 0; i < bottomData.length; i += 4 * SAMPLE) { botSum += (bottomData[i] + bottomData[i+1] + bottomData[i+2]) / 3; botN++; }
 
-    if      (paper < 60)   unreadable.push(label);
-    else if (paper > 248)  unreadable.push(label);
-    else if (contrast < 3) missing.push(label);
+  const topAvg = topN > 0 ? topSum / topN : 128;
+  const botAvg = botN > 0 ? botSum / botN : 128;
+  const tiltImbalance = Math.abs(topAvg - botAvg) / Math.max(topAvg, botAvg, 1);
+
+  console.log(`[Validate] tiltImbalance=${tiltImbalance.toFixed(3)} topAvg=${topAvg.toFixed(1)} botAvg=${botAvg.toFixed(1)}`);
+
+  if (tiltImbalance > 0.55) {
+    return { ok: false, reason: "Strip appears tilted — hold it straight and flat" };
   }
 
-  if (unreadable.length > 0) return { ok: false, reason: `Lines unreadable (${unreadable.join(", ")}) — retake photo` };
-  if (missing.length > 0)    return { ok: false, reason: `${missing.join(", ")} line(s) not visible — check the strip` };
-
-  // ── 5. ALIGNMENT CHECK (cassette centred) ────────────
-  let leftSum = 0, rightSum = 0, leftN = 0, rightN = 0;
-  const midCol = Math.floor(cw / 2);
-  for (let r = 0; r < ch; r += SAMPLE) {
-    for (let c = 0; c < cw; c += SAMPLE) {
-      const idx = (r * cw + c) * 4;
-      const lum = (centre[idx] + centre[idx+1] + centre[idx+2]) / 3;
-      if (c < midCol) { leftSum += lum; leftN++; }
-      else            { rightSum += lum; rightN++; }
-    }
-  }
-  const leftAvg   = leftN  > 0 ? leftSum  / leftN  : 128;
-  const rightAvg  = rightN > 0 ? rightSum / rightN : 128;
-  const imbalance = Math.abs(leftAvg - rightAvg) / Math.max(leftAvg, rightAvg, 1);
-  if (imbalance > 0.35) return { ok: false, reason: "Centre the cassette in the outline" };
-
-  // ── 6. WRONG TEST STRIP CHECK ────────────────────────
-  const lcs = Math.floor(cw * 0.72);
-  const lce = Math.floor(cw * 0.95);
-  const lrs = Math.floor(ch * 0.30);
-  const lre = Math.floor(ch * 0.70);
-
-  let rSum = 0, gSum = 0, bSum = 0, labelN = 0;
-  for (let r = lrs; r < lre; r += SAMPLE) {
-    for (let c = lcs; c < lce; c += SAMPLE) {
-      const idx = (r * cw + c) * 4;
-      rSum += centre[idx];
-      gSum += centre[idx + 1];
-      bSum += centre[idx + 2];
-      labelN++;
-    }
-  }
-
-  if (labelN > 0) {
-    const rAvg   = rSum / labelN;
-    const gAvg   = gSum / labelN;
-    const bAvg   = bSum / labelN;
-    const warmth = (rAvg - bAvg) / Math.max(rAvg, bAvg, gAvg, 1);
-    const THRESH = 0.12;
-
-    if (currentTest === "LH"  && warmth < -THRESH) return { ok: false, reason: "Wrong test strip — you selected LH but this looks like an FSH strip" };
-    if (currentTest === "FSH" && warmth >  THRESH) return { ok: false, reason: "Wrong test strip — you selected FSH but this looks like an LH strip" };
-  }
-
-  // ── ALL CHECKS PASSED ────────────────────────────────
+  // ── ALL CHECKS PASSED — let backend do the rest ──────
+  console.log("[Validate] ✅ All checks passed — sending to backend");
   return { ok: true };
 }
 
@@ -479,21 +406,21 @@ function checkAlignment() {
   if (brightness < 15) { setAligned(false, "Too dark — improve lighting or enable flash"); return; }
   if (brightness > 245) { setAligned(false, "Too bright — reduce lighting"); return; }
 
-  // Blur (variance of luminance)
+  // Blur (variance of luminance) — only reject completely flat frames
   let variance = 0;
   for (let i = 0; i < data.length; i += step) {
     const lum = (data[i] + data[i+1] + data[i+2]) / 3;
     variance += (lum - brightness) * (lum - brightness);
   }
   variance /= count;
-  if (variance < 50) { setAligned(false, "Image too blurry — hold the camera steady"); return; }
+  if (variance < 8) { setAligned(false, "Image too blurry — hold the camera steady"); return; }
 
-  // Background check
+  // Background check — only reject if frame is almost entirely dark
   let whitePx = 0;
   for (let i = 0; i < data.length; i += step) {
-    if ((data[i] + data[i+1] + data[i+2]) / 3 > 160) whitePx++;
+    if ((data[i] + data[i+1] + data[i+2]) / 3 > 100) whitePx++;
   }
-  if (whitePx / count < 0.25) { setAligned(false, "Too much background — move closer"); return; }
+  if (whitePx / count < 0.10) { setAligned(false, "Too much background — move closer"); return; }
 
   hits++;
   if (hits >= HOLD_FRAMES) {
@@ -799,6 +726,10 @@ document.addEventListener("keydown", e => {
 
 updateTestUI();
 startCamera();
+
+// Log API URL on startup — verify in browser console (F12)
+console.log(`[CycleIQ] API URL: ${API_BASE}`);
+console.log(`[CycleIQ] Test mode: ${currentTest}`);
 
 // Expose history for debugging in browser console
 window.getCycleIQResults = getAllResults;
