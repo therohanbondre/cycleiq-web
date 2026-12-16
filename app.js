@@ -26,6 +26,7 @@ let photoBlob     = null;
 let stream        = null;
 let animFrame     = null;
 let toastTimer    = null;
+let lastRejectReason = "Fit the cassette inside the outline"; // stores latest rejection reason
 
 // ── DOM refs ─────────────────────────────────────────────
 const video         = document.getElementById("video");
@@ -533,9 +534,12 @@ function checkAlignment() {
 
 function setAligned(ok, hint) {
   if (!ok && hits > 0) {
-    hits = Math.max(0, hits - 1); // decay slowly instead of hard reset
+    hits = Math.max(0, hits - 1);
   }
   if (!ok && scanning) stopScanLine(false);
+
+  // Always store the latest rejection reason
+  if (!ok && hint) lastRejectReason = hint;
 
   aligned = ok;
   guideOutline.classList.toggle("aligned", ok);
@@ -545,9 +549,8 @@ function setAligned(ok, hint) {
   iconWarn.style.display  = ok ? "none"  : "block";
   statusTitle.textContent = ok ? "Perfect Alignment!" : "Align the cassette";
   statusTitle.classList.toggle("ok", ok);
-  statusSub.textContent   = hint || (ok ? "Ready to capture" : "Fit it inside the outline");
+  statusSub.textContent   = hint || (ok ? "Ready to capture" : lastRejectReason);
 
-  // Auto-start scan line when alignment is first achieved
   if (ok && !scanning && !analysing && !resultShowing && photoBlob === null) {
     startScanLine();
   }
@@ -601,19 +604,127 @@ async function capture() {
     return;
   }
 
-  // Live camera path — start / restart the scan line
+  // Live camera path — run a fresh alignment check right now
+  // so user gets the exact current reason, not a stale message
   if (!aligned) {
-    notify("Align the cassette first");
+    // Run immediate check to get fresh reason
+    runImmediateAlignmentCheck();
     return;
   }
 
   if (scanning) {
-    // Already scanning — tap again restarts
     stopScanLine(false);
     setTimeout(() => startScanLine(), 300);
   } else {
     startScanLine();
   }
+}
+
+/**
+ * Runs alignment checks immediately on button tap
+ * and shows the exact reason why capture is blocked.
+ */
+function runImmediateAlignmentCheck() {
+  if (!stream || !video.videoWidth) {
+    notify("Camera not ready — please wait", 3);
+    return;
+  }
+
+  // Draw fresh frame
+  overlayCanvas.width  = video.videoWidth;
+  overlayCanvas.height = video.videoHeight;
+  ctx.drawImage(video, 0, 0);
+
+  const W = overlayCanvas.width;
+  const H = overlayCanvas.height;
+  const gx = Math.floor(W * 0.30);
+  const gy = Math.floor(H * 0.15);
+  const gw = Math.floor(W * 0.40);
+  const gh = Math.floor(H * 0.70);
+
+  let guideData;
+  try { guideData = ctx.getImageData(gx, gy, gw, gh).data; }
+  catch (e) { notify("Cannot read camera — try again", 3); return; }
+
+  const step = 4 * 8;
+  let total = 0, count = 0;
+  for (let i = 0; i < guideData.length; i += step) {
+    total += (guideData[i] + guideData[i+1] + guideData[i+2]) / 3;
+    count++;
+  }
+  const brightness = count > 0 ? total / count : 0;
+
+  // Check 1 — Brightness
+  if (brightness < 15) {
+    notify("❌ Too dark — improve lighting or enable flash", 4);
+    return;
+  }
+  if (brightness > 248) {
+    notify("❌ Too bright — reduce lighting", 4);
+    return;
+  }
+
+  // Check 2 — Blur
+  let variance = 0;
+  for (let i = 0; i < guideData.length; i += step) {
+    const lum = (guideData[i] + guideData[i+1] + guideData[i+2]) / 3;
+    variance += (lum - brightness) * (lum - brightness);
+  }
+  variance /= count;
+  if (variance < 8) {
+    notify("❌ Image too blurry — hold the camera steady", 4);
+    return;
+  }
+
+  // Check 3 — 4 corners visible
+  const cornerW = Math.floor(gw * 0.15);
+  const cornerH = Math.floor(gh * 0.15);
+
+  function getCornerBrightness(cx, cy) {
+    try {
+      const d = ctx.getImageData(gx + cx, gy + cy, cornerW, cornerH).data;
+      let s = 0, n = 0;
+      for (let i = 0; i < d.length; i += 4 * 4) { s += (d[i] + d[i+1] + d[i+2]) / 3; n++; }
+      return n > 0 ? s / n : 0;
+    } catch (e) { return 0; }
+  }
+
+  const TL = getCornerBrightness(0,            0);
+  const TR = getCornerBrightness(gw - cornerW, 0);
+  const BL = getCornerBrightness(0,            gh - cornerH);
+  const BR = getCornerBrightness(gw - cornerW, gh - cornerH);
+  const THRESH = 80;
+
+  if (TL < THRESH) { notify("❌ Top-left corner not visible — move strip into the outline", 4); return; }
+  if (TR < THRESH) { notify("❌ Top-right corner not visible — move strip into the outline", 4); return; }
+  if (BL < THRESH) { notify("❌ Bottom-left corner not visible — move strip into the outline", 4); return; }
+  if (BR < THRESH) { notify("❌ Bottom-right corner not visible — move strip into the outline", 4); return; }
+
+  // Check 4 — LH / FSH label visible
+  const labelX = gx + Math.floor(gw * 0.78);
+  const labelY = gy + Math.floor(gh * 0.30);
+  const labelW = Math.floor(gw * 0.18);
+  const labelH = Math.floor(gh * 0.40);
+
+  let lb = 0, lv = 0, ln = 0;
+  try {
+    const ld = ctx.getImageData(labelX, labelY, labelW, labelH).data;
+    for (let i = 0; i < ld.length; i += 4 * 4) { lb += (ld[i] + ld[i+1] + ld[i+2]) / 3; ln++; }
+    lb /= ln;
+    for (let i = 0; i < ld.length; i += 4 * 4) {
+      const lum = (ld[i] + ld[i+1] + ld[i+2]) / 3;
+      lv += (lum - lb) * (lum - lb);
+    }
+    lv /= ln;
+  } catch (e) { lv = 999; }
+
+  if (lb < 100 || lv < 80) {
+    notify(`❌ ${currentTest} label not visible — keep the label on the right side`, 4);
+    return;
+  }
+
+  // All checks pass but hits < HOLD_FRAMES — just not stable yet
+  notify("⏳ Almost there — hold the camera still for a moment", 3);
 }
 
 // ════════════════════════════════════════════════════════
