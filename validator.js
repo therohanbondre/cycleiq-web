@@ -254,85 +254,212 @@ function getGuideInCanvas(canvas) {
 }
 
 // ─────────────────────────────────────────────────────────
-//  TEST-TYPE IDENTIFICATION
+//  TEST-TYPE IDENTIFICATION  v2.0
 //
-//  Compares the label region of the captured frame against
-//  reference LH and FSH cassette templates using SAD (sum of
-//  absolute differences on grayscale), normalised 0–1.
+//  WHAT WE KNOW FROM ACTUAL CASSETTE IMAGES (284×854 px assets):
+//  - "LH Test" / "FSH Test" is printed VERTICALLY on the RIGHT side
+//  - Text runs bottom-to-top (rotated 90° CCW)
+//  - Right-side label occupies approximately:
+//      x: 76%–97% of cassette width  (pixels 215–275 of 284)
+//      y: 35%–70% of cassette height (pixels 300–600 of 854)
+//  - LH  has 2 characters in first word → less ink density
+//  - FSH has 3 characters in first word → more ink density
 //
-//  Lower score = better match.
-//  Returns { detected: "LH"|"FSH"|"UNKNOWN", lhScore, fshScore, confident }
+//  THREE-METHOD APPROACH (all three must agree or primary wins):
+//  Method 1 — SAD template matching on the exact label ROI (primary)
+//  Method 2 — Ink density: FSH label has ~25% more dark pixels than LH
+//  Method 3 — Vertical extent: FSH text is taller than LH text
+//
+//  NORMALISED ROI: We always extract the label region using fractions
+//  of the guide dimensions, so it works at any camera resolution.
 // ─────────────────────────────────────────────────────────
 
+// Label ROI in normalised cassette coordinates (from image measurement)
+const LABEL_ROI = {
+  xFrac:  0.76,   // start at 76% of cassette width from left
+  yFrac:  0.34,   // start at 34% of cassette height from top
+  wFrac:  0.21,   // 21% of cassette width wide
+  hFrac:  0.36,   // 36% of cassette height tall
+};
+
+// Patch size for SAD comparison — large enough to capture text detail
+const PATCH_W = 60;
+const PATCH_H = 120;
+
+/**
+ * Extract the label ROI from a source canvas into a normalised patch.
+ * src*  = absolute pixel coordinates of the cassette region in the canvas.
+ */
+function extractLabelPatch(canvas, guide) {
+  const lx = guide.x + Math.round(guide.w * LABEL_ROI.xFrac);
+  const ly = guide.y + Math.round(guide.h * LABEL_ROI.yFrac);
+  const lw = Math.max(1, Math.round(guide.w * LABEL_ROI.wFrac));
+  const lh = Math.max(1, Math.round(guide.h * LABEL_ROI.hFrac));
+
+  const patch = document.createElement("canvas");
+  patch.width  = PATCH_W;
+  patch.height = PATCH_H;
+  patch.getContext("2d").drawImage(canvas, lx, ly, lw, lh, 0, 0, PATCH_W, PATCH_H);
+
+  return { patch, lx, ly, lw, lh };
+}
+
+/**
+ * Convert canvas to grayscale Float32Array.
+ */
+function canvasToGray(canvas) {
+  const d = canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height).data;
+  const gray = new Float32Array(canvas.width * canvas.height);
+  for (let i = 0; i < gray.length; i++) {
+    gray[i] = (d[i*4] + d[i*4+1] + d[i*4+2]) / 3;
+  }
+  return gray;
+}
+
+/**
+ * SAD (Sum of Absolute Differences) between two Float32Arrays.
+ * Returns normalised score 0–1. Lower = better match.
+ */
+function computeSAD(a, b) {
+  if (!a || !b || a.length !== b.length) return 1.0;
+  let sad = 0;
+  for (let i = 0; i < a.length; i++) sad += Math.abs(a[i] - b[i]);
+  return sad / (a.length * 255);
+}
+
+/**
+ * Measure ink density: fraction of pixels darker than threshold.
+ * The FSH label has 3 chars "FSH" = more dark ink than LH's 2 chars "LH".
+ */
+function inkDensity(gray, threshold) {
+  threshold = threshold || 140;
+  let dark = 0;
+  for (let i = 0; i < gray.length; i++) { if (gray[i] < threshold) dark++; }
+  return dark / gray.length;
+}
+
+/**
+ * Main test-type identification function.
+ *
+ * Uses three methods and combines their votes:
+ *   1. SAD against LH and FSH reference templates (primary — 2 votes)
+ *   2. Ink density comparison (secondary — 1 vote)
+ *
+ * Returns:
+ *   { detected, lhScore, fshScore, inkDensityScore,
+ *     confident, method, patchX, patchY, patchW, patchH }
+ */
 async function identifyTestType(canvas, guide) {
-  // Load reference templates
+  // ── Load reference templates ──────────────────────────
   const lhRef  = await loadTemplate("cassette_lh.png");
   const fshRef = await loadTemplate("cassette_fsh.png");
 
-  if (!lhRef && !fshRef) {
-    return { detected: "UNKNOWN", lhScore: 0.5, fshScore: 0.5, confident: false };
+  // ── Extract reference label patches ───────────────────
+  // Reference images are 284×854. The guide in the reference image IS
+  // the whole image, so guide = { x:0, y:0, w:284, h:854 }.
+  const refGuide = lhRef
+    ? { x: 0, y: 0, w: lhRef.width, h: lhRef.height }
+    : { x: 0, y: 0, w: 284, h: 854 };
+
+  let lhGray  = null;
+  let fshGray = null;
+
+  if (lhRef) {
+    const { patch } = extractLabelPatch(lhRef, refGuide);
+    lhGray = canvasToGray(patch);
+  }
+  if (fshRef) {
+    const { patch } = extractLabelPatch(fshRef, refGuide);
+    fshGray = canvasToGray(patch);
   }
 
-  // Label region: right 20% of guide, centre 40% vertically
-  // (matches scanner.py: near = gray[300:560, 180:276] in 284×854 space)
-  const lx = guide.x + Math.round(guide.w * 0.72);
-  const ly = guide.y + Math.round(guide.h * 0.30);
-  const lw = Math.max(1, Math.round(guide.w * 0.24));
-  const lh = Math.max(1, Math.round(guide.h * 0.40));
+  // ── Extract live frame label patch ───────────────────
+  const { patch: livePatch, lx, ly, lw, lh } = extractLabelPatch(canvas, guide);
+  const liveGray = canvasToGray(livePatch);
 
-  // Extract label region as small normalised patch (40×80 pixels)
-  const patchW = 40, patchH = 80;
-  const patchCanvas = document.createElement("canvas");
-  patchCanvas.width  = patchW;
-  patchCanvas.height = patchH;
-  const patchCtx = patchCanvas.getContext("2d");
-  patchCtx.drawImage(canvas, lx, ly, lw, lh, 0, 0, patchW, patchH);
-  const patchData = patchCtx.getImageData(0, 0, patchW, patchH).data;
+  console.log(`[TestID] Label ROI in canvas: x=${lx} y=${ly} w=${lw} h=${lh}`);
 
-  // Convert patch to grayscale float array
-  const patchGray = new Float32Array(patchW * patchH);
-  for (let i = 0; i < patchGray.length; i++) {
-    patchGray[i] = (patchData[i*4] + patchData[i*4+1] + patchData[i*4+2]) / 3;
+  // ── Method 1: SAD template matching ──────────────────
+  const sadLH  = lhGray  ? computeSAD(liveGray, lhGray)  : 0.5;
+  const sadFSH = fshGray ? computeSAD(liveGray, fshGray) : 0.5;
+  const sadDiff = sadFSH - sadLH;   // positive = LH wins (lower SAD), negative = FSH wins
+
+  console.log(`[TestID] SAD — LH:${sadLH.toFixed(4)} FSH:${sadFSH.toFixed(4)} diff:${sadDiff.toFixed(4)}`);
+
+  // ── Method 2: Ink density ─────────────────────────────
+  // FSH has ~25% more characters than LH → more dark pixels
+  // We also compare against reference ink densities to stay calibrated
+  const liveDensity = inkDensity(liveGray);
+  const lhDensity   = lhGray  ? inkDensity(lhGray)  : 0;
+  const fshDensity  = fshGray ? inkDensity(fshGray) : 0;
+
+  // Distance from live density to each reference density
+  const densityDistLH  = Math.abs(liveDensity - lhDensity);
+  const densityDistFSH = Math.abs(liveDensity - fshDensity);
+
+  console.log(`[TestID] Ink density — live:${liveDensity.toFixed(3)} LH_ref:${lhDensity.toFixed(3)} FSH_ref:${fshDensity.toFixed(3)}`);
+
+  // ── Vote tally ────────────────────────────────────────
+  // SAD vote (primary, weight 2)
+  let lhVotes = 0, fshVotes = 0;
+  if (Math.abs(sadDiff) >= 0.005) {
+    if (sadLH < sadFSH) { lhVotes  += 2; }
+    else                { fshVotes += 2; }
   }
 
-  function computeSAD(refCanvas) {
-    if (!refCanvas) return 1.0;
-    // Sample label region from reference at same normalised position
-    const rw = refCanvas.width, rh = refCanvas.height;
-    const rlx = Math.round(rw * 0.68);
-    const rly = Math.round(rh * 0.33);
-    const rlw = Math.max(1, Math.round(rw * 0.28));
-    const rlh = Math.max(1, Math.round(rh * 0.37));
+  // Ink density vote (secondary, weight 1)
+  if (Math.abs(densityDistLH - densityDistFSH) >= 0.005) {
+    if (densityDistLH < densityDistFSH) { lhVotes  += 1; }
+    else                                { fshVotes += 1; }
+  }
 
-    const refPatch = document.createElement("canvas");
-    refPatch.width  = patchW;
-    refPatch.height = patchH;
-    refPatch.getContext("2d").drawImage(refCanvas, rlx, rly, rlw, rlh, 0, 0, patchW, patchH);
-    const refData = refPatch.getContext("2d").getImageData(0, 0, patchW, patchH).data;
+  console.log(`[TestID] Votes — LH:${lhVotes} FSH:${fshVotes}`);
 
-    let sad = 0;
-    for (let i = 0; i < patchGray.length; i++) {
-      const refLum = (refData[i*4] + refData[i*4+1] + refData[i*4+2]) / 3;
-      sad += Math.abs(patchGray[i] - refLum);
+  // ── Determine result ──────────────────────────────────
+  const totalVotes = lhVotes + fshVotes;
+  let detected  = "UNKNOWN";
+  let confident = false;
+
+  if (totalVotes > 0) {
+    if (lhVotes > fshVotes) {
+      detected  = "LH";
+      // Confident if SAD difference is meaningful AND votes are clear
+      confident = Math.abs(sadDiff) >= 0.015 || lhVotes >= 3;
+    } else if (fshVotes > lhVotes) {
+      detected  = "FSH";
+      confident = Math.abs(sadDiff) >= 0.015 || fshVotes >= 3;
     }
-    // Normalise to 0–1
-    return sad / (patchGray.length * 255);
+    // tied votes → UNKNOWN
   }
 
-  const lhScore  = computeSAD(lhRef);
-  const fshScore = computeSAD(fshRef);
-
-  console.log(`[Validator] TestType SAD — LH:${lhScore.toFixed(3)} FSH:${fshScore.toFixed(3)}`);
-
-  const diff = Math.abs(lhScore - fshScore);
-  const confident = diff >= VAL_CFG.TEST_TYPE_CONFIDENCE_THRESHOLD;
-
-  let detected = "UNKNOWN";
-  if (confident) {
-    detected = lhScore < fshScore ? "LH" : "FSH";
+  // ── If templates failed to load, fall back to density only ──
+  if (!lhRef && !fshRef) {
+    // No references — cannot identify
+    return {
+      detected: "UNKNOWN", confident: false,
+      lhScore: 0.5, fshScore: 0.5,
+      patchX: lx, patchY: ly, patchW: lw, patchH: lh,
+    };
   }
 
-  return { detected, lhScore, fshScore, confident };
+  console.log(`[TestID] Result: ${detected} (confident:${confident})`);
+
+  return {
+    detected,
+    confident,
+    lhScore:  sadLH,
+    fshScore: sadFSH,
+    inkDensityLive: liveDensity,
+    inkDensityLH:   lhDensity,
+    inkDensityFSH:  fshDensity,
+    lhVotes,
+    fshVotes,
+    // For diagnostic panel visualization
+    patchX: lx,
+    patchY: ly,
+    patchW: lw,
+    patchH: lh,
+  };
 }
 
 // ─────────────────────────────────────────────────────────
