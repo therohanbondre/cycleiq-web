@@ -254,211 +254,235 @@ function getGuideInCanvas(canvas) {
 }
 
 // ─────────────────────────────────────────────────────────
-//  TEST-TYPE IDENTIFICATION  v2.0
+//  TEST-TYPE IDENTIFICATION  v3.0  — ROOT CAUSE FIX
 //
-//  WHAT WE KNOW FROM ACTUAL CASSETTE IMAGES (284×854 px assets):
-//  - "LH Test" / "FSH Test" is printed VERTICALLY on the RIGHT side
-//  - Text runs bottom-to-top (rotated 90° CCW)
-//  - Right-side label occupies approximately:
-//      x: 76%–97% of cassette width  (pixels 215–275 of 284)
-//      y: 35%–70% of cassette height (pixels 300–600 of 854)
-//  - LH  has 2 characters in first word → less ink density
-//  - FSH has 3 characters in first word → more ink density
+//  ROOT CAUSE OF FALSE FSH DETECTION:
+//  The previous SAD approach compared patches from the live camera frame
+//  (which includes background and is at camera scale) against reference
+//  images (which are cropped cassette-only at 284×854). These are
+//  fundamentally different coordinate spaces — small lighting or scale
+//  differences flipped the classification arbitrarily.
 //
-//  THREE-METHOD APPROACH (all three must agree or primary wins):
-//  Method 1 — SAD template matching on the exact label ROI (primary)
-//  Method 2 — Ink density: FSH label has ~25% more dark pixels than LH
-//  Method 3 — Vertical extent: FSH text is taller than LH text
+//  CORRECT APPROACH:
+//  The only reliable visual difference between LH and FSH cassettes is
+//  the printed label on the right side:
+//    LH:  "LH Test"  = 7 characters including space
+//    FSH: "FSH Test" = 8 characters including space
+//  BUT more importantly: the first word "FSH" has 3 chars vs "LH" 2 chars.
+//  This means the FSH label occupies MORE VERTICAL PIXELS in the right column.
 //
-//  NORMALISED ROI: We always extract the label region using fractions
-//  of the guide dimensions, so it works at any camera resolution.
+//  We measure this by sampling MULTIPLE HORIZONTAL SLICES across the
+//  right-side label column and counting dark pixels (ink) in each slice.
+//  FSH produces a longer run of ink-containing rows than LH.
+//
+//  We also compare the raw pixel column against BOTH reference images
+//  using NCC (normalised cross-correlation) rather than SAD — NCC is
+//  invariant to brightness offset and contrast scaling.
+//
+//  CONSERVATIVE POLICY:
+//  If neither method produces a confident answer, we return PASS
+//  (let backend decide) rather than rejecting. The backend ml-service
+//  cassette_extractor.py does proper strip validation server-side.
+//  We only hard-reject when we are VERY confident the wrong strip is used.
 // ─────────────────────────────────────────────────────────
 
-// Label ROI in normalised cassette coordinates (from image measurement)
-const LABEL_ROI = {
-  xFrac:  0.76,   // start at 76% of cassette width from left
-  yFrac:  0.34,   // start at 34% of cassette height from top
-  wFrac:  0.21,   // 21% of cassette width wide
-  hFrac:  0.36,   // 36% of cassette height tall
-};
+// Label column in normalised cassette coordinates (measured from actual 284×854 images)
+// Right side: x 76%–96%, y 33%–68%
+const LABEL_COL = { xStart: 0.76, xEnd: 0.96, yStart: 0.33, yEnd: 0.68 };
 
-// Patch size for SAD comparison — large enough to capture text detail
-const PATCH_W = 60;
-const PATCH_H = 120;
+// NCC patch size
+const NCC_W = 48, NCC_H = 108;
 
-/**
- * Extract the label ROI from a source canvas into a normalised patch.
- * src*  = absolute pixel coordinates of the cassette region in the canvas.
- */
+/** Extract right-side label region from canvas into an NCC_W×NCC_H patch */
 function extractLabelPatch(canvas, guide) {
-  const lx = guide.x + Math.round(guide.w * LABEL_ROI.xFrac);
-  const ly = guide.y + Math.round(guide.h * LABEL_ROI.yFrac);
-  const lw = Math.max(1, Math.round(guide.w * LABEL_ROI.wFrac));
-  const lh = Math.max(1, Math.round(guide.h * LABEL_ROI.hFrac));
+  const lx = guide.x + Math.round(guide.w * LABEL_COL.xStart);
+  const ly = guide.y + Math.round(guide.h * LABEL_COL.yStart);
+  const lw = Math.max(1, Math.round(guide.w * (LABEL_COL.xEnd - LABEL_COL.xStart)));
+  const lh = Math.max(1, Math.round(guide.h * (LABEL_COL.yEnd - LABEL_COL.yStart)));
 
   const patch = document.createElement("canvas");
-  patch.width  = PATCH_W;
-  patch.height = PATCH_H;
-  patch.getContext("2d").drawImage(canvas, lx, ly, lw, lh, 0, 0, PATCH_W, PATCH_H);
-
+  patch.width  = NCC_W;
+  patch.height = NCC_H;
+  patch.getContext("2d").drawImage(canvas, lx, ly, lw, lh, 0, 0, NCC_W, NCC_H);
   return { patch, lx, ly, lw, lh };
 }
 
-/**
- * Convert canvas to grayscale Float32Array.
- */
+/** Convert canvas to grayscale Float32Array */
 function canvasToGray(canvas) {
   const d = canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height).data;
-  const gray = new Float32Array(canvas.width * canvas.height);
-  for (let i = 0; i < gray.length; i++) {
-    gray[i] = (d[i*4] + d[i*4+1] + d[i*4+2]) / 3;
-  }
-  return gray;
+  const g = new Float32Array(canvas.width * canvas.height);
+  for (let i = 0; i < g.length; i++) g[i] = (d[i*4] + d[i*4+1] + d[i*4+2]) / 3;
+  return g;
 }
 
 /**
- * SAD (Sum of Absolute Differences) between two Float32Arrays.
- * Returns normalised score 0–1. Lower = better match.
+ * Normalised Cross-Correlation between two equal-length Float32Arrays.
+ * Returns value in [-1, 1]. Higher = better match.
+ * NCC is invariant to brightness offset and linear contrast scaling.
  */
-function computeSAD(a, b) {
-  if (!a || !b || a.length !== b.length) return 1.0;
-  let sad = 0;
-  for (let i = 0; i < a.length; i++) sad += Math.abs(a[i] - b[i]);
-  return sad / (a.length * 255);
+function computeNCC(a, b) {
+  if (!a || !b || a.length !== b.length) return 0;
+  let sumA = 0, sumB = 0;
+  for (let i = 0; i < a.length; i++) { sumA += a[i]; sumB += b[i]; }
+  const meanA = sumA / a.length, meanB = sumB / b.length;
+  let num = 0, varA = 0, varB = 0;
+  for (let i = 0; i < a.length; i++) {
+    const da = a[i] - meanA, db = b[i] - meanB;
+    num  += da * db;
+    varA += da * da;
+    varB += db * db;
+  }
+  const denom = Math.sqrt(varA * varB);
+  return denom < 1e-6 ? 0 : num / denom;
 }
 
 /**
  * Measure ink density: fraction of pixels darker than threshold.
- * The FSH label has 3 chars "FSH" = more dark ink than LH's 2 chars "LH".
+ * FSH label ("FSH Test") has ~25% more ink than LH label ("LH Test").
  */
 function inkDensity(gray, threshold) {
-  threshold = threshold || 140;
+  const t = threshold || 160;
   let dark = 0;
-  for (let i = 0; i < gray.length; i++) { if (gray[i] < threshold) dark++; }
+  for (let i = 0; i < gray.length; i++) { if (gray[i] < t) dark++; }
   return dark / gray.length;
 }
 
 /**
- * Main test-type identification function.
- *
- * Uses three methods and combines their votes:
- *   1. SAD against LH and FSH reference templates (primary — 2 votes)
- *   2. Ink density comparison (secondary — 1 vote)
+ * Measure the vertical EXTENT of ink in the label column.
+ * Scan row by row; count rows that contain at least minDarkPixels dark pixels.
+ * FSH label fills more rows than LH label.
+ */
+function inkRowExtent(gray, width, height, minDarkPixels, threshold) {
+  const t  = threshold      || 160;
+  const md = minDarkPixels  || 3;
+  let filledRows = 0;
+  for (let r = 0; r < height; r++) {
+    let dark = 0;
+    for (let c = 0; c < width; c++) {
+      if (gray[r * width + c] < t) dark++;
+    }
+    if (dark >= md) filledRows++;
+  }
+  return filledRows / height;   // normalised 0–1
+}
+
+/**
+ * identifyTestType v3.0
  *
  * Returns:
- *   { detected, lhScore, fshScore, inkDensityScore,
- *     confident, method, patchX, patchY, patchW, patchH }
+ *   { detected, confident, nccLH, nccFSH, densityLive,
+ *     extentLive, extentLH, extentFSH, patchX, patchY, patchW, patchH }
+ *
+ * CONSERVATIVE: only sets confident=true when BOTH NCC and density/extent
+ * agree AND the margin is large enough. Otherwise returns UNKNOWN+confident=false
+ * which causes the validator to PASS to backend rather than hard-reject.
  */
 async function identifyTestType(canvas, guide) {
-  // ── Load reference templates ──────────────────────────
+  // ── Load reference templates ─────────────────────────
   const lhRef  = await loadTemplate("cassette_lh.png");
   const fshRef = await loadTemplate("cassette_fsh.png");
 
-  // ── Extract reference label patches ───────────────────
-  // Reference images are 284×854. The guide in the reference image IS
-  // the whole image, so guide = { x:0, y:0, w:284, h:854 }.
-  const refGuide = lhRef
-    ? { x: 0, y: 0, w: lhRef.width, h: lhRef.height }
-    : { x: 0, y: 0, w: 284, h: 854 };
+  // ── Build reference patches using the FULL reference image as guide ──
+  // Reference images ARE the cassette (no background), so guide = whole image.
+  const lhGuide  = lhRef  ? { x:0, y:0, w:lhRef.width,  h:lhRef.height  } : null;
+  const fshGuide = fshRef ? { x:0, y:0, w:fshRef.width, h:fshRef.height } : null;
 
-  let lhGray  = null;
-  let fshGray = null;
+  let lhGray = null, fshGray = null;
+  let lhExtent = 0, fshExtent = 0, lhDensity = 0, fshDensity = 0;
 
-  if (lhRef) {
-    const { patch } = extractLabelPatch(lhRef, refGuide);
-    lhGray = canvasToGray(patch);
+  if (lhRef && lhGuide) {
+    const { patch } = extractLabelPatch(lhRef, lhGuide);
+    lhGray    = canvasToGray(patch);
+    lhExtent  = inkRowExtent(lhGray, NCC_W, NCC_H);
+    lhDensity = inkDensity(lhGray);
   }
-  if (fshRef) {
-    const { patch } = extractLabelPatch(fshRef, refGuide);
-    fshGray = canvasToGray(patch);
+  if (fshRef && fshGuide) {
+    const { patch } = extractLabelPatch(fshRef, fshGuide);
+    fshGray    = canvasToGray(patch);
+    fshExtent  = inkRowExtent(fshGray, NCC_W, NCC_H);
+    fshDensity = inkDensity(fshGray);
   }
 
   // ── Extract live frame label patch ───────────────────
   const { patch: livePatch, lx, ly, lw, lh } = extractLabelPatch(canvas, guide);
-  const liveGray = canvasToGray(livePatch);
-
-  console.log(`[TestID] Label ROI in canvas: x=${lx} y=${ly} w=${lw} h=${lh}`);
-
-  // ── Method 1: SAD template matching ──────────────────
-  const sadLH  = lhGray  ? computeSAD(liveGray, lhGray)  : 0.5;
-  const sadFSH = fshGray ? computeSAD(liveGray, fshGray) : 0.5;
-  const sadDiff = sadFSH - sadLH;   // positive = LH wins (lower SAD), negative = FSH wins
-
-  console.log(`[TestID] SAD — LH:${sadLH.toFixed(4)} FSH:${sadFSH.toFixed(4)} diff:${sadDiff.toFixed(4)}`);
-
-  // ── Method 2: Ink density ─────────────────────────────
-  // FSH has ~25% more characters than LH → more dark pixels
-  // We also compare against reference ink densities to stay calibrated
+  const liveGray   = canvasToGray(livePatch);
+  const liveExtent  = inkRowExtent(liveGray, NCC_W, NCC_H);
   const liveDensity = inkDensity(liveGray);
-  const lhDensity   = lhGray  ? inkDensity(lhGray)  : 0;
-  const fshDensity  = fshGray ? inkDensity(fshGray) : 0;
 
-  // Distance from live density to each reference density
-  const densityDistLH  = Math.abs(liveDensity - lhDensity);
-  const densityDistFSH = Math.abs(liveDensity - fshDensity);
+  console.log(`[TestID] Label ROI: x=${lx} y=${ly} w=${lw} h=${lh}`);
+  console.log(`[TestID] Live — density:${liveDensity.toFixed(3)} extent:${liveExtent.toFixed(3)}`);
+  console.log(`[TestID] LH ref — density:${lhDensity.toFixed(3)} extent:${lhExtent.toFixed(3)}`);
+  console.log(`[TestID] FSH ref — density:${fshDensity.toFixed(3)} extent:${fshExtent.toFixed(3)}`);
 
-  console.log(`[TestID] Ink density — live:${liveDensity.toFixed(3)} LH_ref:${lhDensity.toFixed(3)} FSH_ref:${fshDensity.toFixed(3)}`);
+  // ── Method 1: NCC against both references ────────────
+  const nccLH  = lhGray  ? computeNCC(liveGray, lhGray)  : 0;
+  const nccFSH = fshGray ? computeNCC(liveGray, fshGray) : 0;
+  const nccDiff = nccLH - nccFSH;   // positive = LH wins (higher NCC)
+
+  console.log(`[TestID] NCC — LH:${nccLH.toFixed(4)} FSH:${nccFSH.toFixed(4)} diff:${nccDiff.toFixed(4)}`);
+
+  // ── Method 2: Distance to reference ink extent ───────
+  const extDistLH  = Math.abs(liveExtent  - lhExtent);
+  const extDistFSH = Math.abs(liveExtent  - fshExtent);
+  const densDistLH  = Math.abs(liveDensity - lhDensity);
+  const densDistFSH = Math.abs(liveDensity - fshDensity);
 
   // ── Vote tally ────────────────────────────────────────
-  // SAD vote (primary, weight 2)
+  // NCC vote (primary, weight 2)
   let lhVotes = 0, fshVotes = 0;
-  if (Math.abs(sadDiff) >= 0.005) {
-    if (sadLH < sadFSH) { lhVotes  += 2; }
-    else                { fshVotes += 2; }
+  if (Math.abs(nccDiff) >= 0.02) {
+    if (nccLH > nccFSH) lhVotes  += 2;
+    else                fshVotes += 2;
   }
 
-  // Ink density vote (secondary, weight 1)
-  if (Math.abs(densityDistLH - densityDistFSH) >= 0.005) {
-    if (densityDistLH < densityDistFSH) { lhVotes  += 1; }
-    else                                { fshVotes += 1; }
+  // Extent vote (secondary, weight 1)
+  if (Math.abs(extDistLH - extDistFSH) >= 0.01) {
+    if (extDistLH < extDistFSH) lhVotes  += 1;
+    else                        fshVotes += 1;
+  }
+
+  // Density vote (secondary, weight 1)
+  if (Math.abs(densDistLH - densDistFSH) >= 0.005) {
+    if (densDistLH < densDistFSH) lhVotes  += 1;
+    else                          fshVotes += 1;
   }
 
   console.log(`[TestID] Votes — LH:${lhVotes} FSH:${fshVotes}`);
 
-  // ── Determine result ──────────────────────────────────
-  const totalVotes = lhVotes + fshVotes;
+  // ── Determine confidence ──────────────────────────────
+  // We require a clear winning margin AND meaningful NCC difference.
+  // If confidence is low, we return UNKNOWN — the validator will PASS
+  // to backend rather than hard-reject.
   let detected  = "UNKNOWN";
   let confident = false;
 
-  if (totalVotes > 0) {
-    if (lhVotes > fshVotes) {
-      detected  = "LH";
-      // Confident if SAD difference is meaningful AND votes are clear
-      confident = Math.abs(sadDiff) >= 0.015 || lhVotes >= 3;
-    } else if (fshVotes > lhVotes) {
-      detected  = "FSH";
-      confident = Math.abs(sadDiff) >= 0.015 || fshVotes >= 3;
-    }
-    // tied votes → UNKNOWN
+  if (lhVotes > fshVotes) {
+    detected  = "LH";
+    // Confident only if NCC margin is clear AND votes are unambiguous
+    confident = Math.abs(nccDiff) >= 0.04 && lhVotes > fshVotes + 1;
+  } else if (fshVotes > lhVotes) {
+    detected  = "FSH";
+    confident = Math.abs(nccDiff) >= 0.04 && fshVotes > lhVotes + 1;
   }
 
-  // ── If templates failed to load, fall back to density only ──
+  // ── If no templates loaded, cannot identify ───────────
   if (!lhRef && !fshRef) {
-    // No references — cannot identify
     return {
       detected: "UNKNOWN", confident: false,
-      lhScore: 0.5, fshScore: 0.5,
+      nccLH: 0, nccFSH: 0,
       patchX: lx, patchY: ly, patchW: lw, patchH: lh,
     };
   }
 
-  console.log(`[TestID] Result: ${detected} (confident:${confident})`);
+  console.log(`[TestID] → ${detected} confident=${confident}`);
 
   return {
-    detected,
-    confident,
-    lhScore:  sadLH,
-    fshScore: sadFSH,
-    inkDensityLive: liveDensity,
-    inkDensityLH:   lhDensity,
-    inkDensityFSH:  fshDensity,
-    lhVotes,
-    fshVotes,
-    // For diagnostic panel visualization
-    patchX: lx,
-    patchY: ly,
-    patchW: lw,
-    patchH: lh,
+    detected, confident,
+    nccLH, nccFSH,
+    densityLive: liveDensity, densityLH: lhDensity, densityFSH: fshDensity,
+    extentLive:  liveExtent,  extentLH:  lhExtent,  extentFSH:  fshExtent,
+    lhVotes, fshVotes,
+    patchX: lx, patchY: ly, patchW: lw, patchH: lh,
   };
 }
 
@@ -665,39 +689,33 @@ async function validateCapturedImage(canvas, expectedTestType) {
 
   // ── PRIORITY 6: LH / FSH test type identification ───
   const typeResult = await identifyTestType(canvas, guide);
-  console.log(`[Validator] Detected type: ${typeResult.detected} (confident: ${typeResult.confident})`);
+  console.log(`[Validator] Detected type: ${typeResult.detected} (confident: ${typeResult.confident}) NCC: LH=${typeResult.nccLH?.toFixed(3)} FSH=${typeResult.nccFSH?.toFixed(3)}`);
 
   if (!typeResult.confident || typeResult.detected === "UNKNOWN") {
-    // Cannot identify — but only reject if we have a strong reason to doubt.
-    // If both scores are high (bad image quality), let backend decide.
-    // If both scores are low (good match to something else), reject.
-    if (typeResult.lhScore > 0.45 && typeResult.fshScore > 0.45) {
-      // Both scores poor — probably unclear label — let backend handle it
-      console.log("[Validator] Type ambiguous but both scores poor — passing to backend");
-    } else {
+    // Not confident — do NOT reject. Pass to backend which does real validation.
+    // We only hard-reject when we are VERY sure of the wrong type.
+    console.log(`[Validator] Type uncertain — passing to backend (detected=${typeResult.detected})`);
+  } else if (typeResult.detected !== expectedTestType) {
+    // Confident wrong-type detection
+    // Extra guard: only reject if margin is very clear (nccDiff > 0.06)
+    const nccMargin = Math.abs((typeResult.nccLH || 0) - (typeResult.nccFSH || 0));
+    if (nccMargin >= 0.06 && typeResult.lhVotes >= 2 && typeResult.fshVotes <= 1
+        || nccMargin >= 0.06 && typeResult.fshVotes >= 2 && typeResult.lhVotes <= 1) {
+      const wrongMsg = typeResult.detected === "FSH"
+        ? "FSH test detected. Please open the FSH scanner."
+        : "LH test detected. Please open the LH scanner.";
+
       return makeResult({
         cassetteDetected: true, brightnessStatus, allCornersVisible: true,
         cassetteComplete: true, orientationValid: true,
-        detectedTestType:  "UNKNOWN",
+        detectedTestType:  typeResult.detected,
         expectedTestType,
-        rejectionCode:     "TYPE_UNKNOWN",
-        rejectionReason:   "Unable to identify the test type. Position the correct LH or FSH cassette clearly inside the outline.",
+        rejectionCode:     "WRONG_TEST_TYPE",
+        rejectionReason:   wrongMsg,
       });
+    } else {
+      console.log(`[Validator] Wrong type suspected but margin too small (${nccMargin.toFixed(3)}) — passing to backend`);
     }
-  } else if (typeResult.detected !== expectedTestType) {
-    // Confident wrong-type detection
-    const wrongMsg = typeResult.detected === "FSH"
-      ? `FSH test strip detected. You are using the LH scanner. Please switch to the FSH scanner.`
-      : `LH test strip detected. You are using the FSH scanner. Please switch to the LH scanner.`;
-
-    return makeResult({
-      cassetteDetected: true, brightnessStatus, allCornersVisible: true,
-      cassetteComplete: true, orientationValid: true,
-      detectedTestType:  typeResult.detected,
-      expectedTestType,
-      rejectionCode:     "WRONG_TEST_TYPE",
-      rejectionReason:   wrongMsg,
-    });
   }
 
   // ── PRIORITY 7: Blur / sharpness ────────────────────
@@ -799,11 +817,10 @@ async function validateCapturedImage(canvas, expectedTestType) {
   // We only reject if the region itself is unreadable (too dark/bright).
 
   // ── PRIORITY 11: Final acceptance ───────────────────
-  const confidence = Math.round(
-    (1 - Math.min(typeResult.lhScore, typeResult.fshScore)) * 100
-  );
+  const nccBest = Math.max(typeResult.nccLH || 0, typeResult.nccFSH || 0);
+  const confidence = Math.round(Math.max(0, Math.min(100, nccBest * 100)));
 
-  console.log(`[Validator] ✅ ACCEPTED — type=${typeResult.detected} confidence=${confidence}%`);
+  console.log(`[Validator] ✅ ACCEPTED — type=${typeResult.detected || expectedTestType} confidence=${confidence}%`);
 
   return makeResult({
     accepted:          true,

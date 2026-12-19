@@ -130,29 +130,27 @@ document.querySelector(".logo-wrap")?.addEventListener("click", () => {
 function updateDiagPanel() {
   if (diagPanel.style.display === "none") return;
   diagPanel.innerHTML = `
-<b>── CYCLE IQ DIAG v4.0 ──</b>
+<b>── CYCLE IQ DIAG v4.1 ──</b>
 <b>Camera</b>
   Native:  ${diag.camW} × ${diag.camH}
   Display: ${diag.dispW} × ${diag.dispH}
   State:   ${video.readyState} (need ≥2)
   Stream:  ${stream ? "✓ active" : "✗ none"}
 
-<b>Frame Analysis</b>
+<b>Frame</b>
   Brightness: ${diag.brightness.toFixed(1)} /255
-  Blur score: ${diag.blurScore.toFixed(1)} (need >10)
+  Blur:       ${diag.blurScore.toFixed(1)} (need >10)
   Hits:       ${diag.hits}/${HOLD_FRAMES}
-
-<b>Alignment</b>
-  Status: ${diag.aligned ? "✓ ALIGNED" : "✗ " + lastRejectReason.substring(0,28)}
+  Aligned:    ${diag.aligned ? "✓ YES" : "✗ NO"}
 
 <b>Validation Gate</b>
   Status: ${diag.apiStatus}
   Result: ${diag.evalStatus}
   Blob:   ${diag.blobSize > 0 ? (diag.blobSize/1024).toFixed(1)+"KB" : "—"}
-  ${diag.lastError ? "⚠ "+diag.lastError.substring(0,28) : ""}
+  ${diag.lastError ? "⚠ "+diag.lastError.substring(0,30) : ""}
 
 <b>Test Mode</b>: ${currentTest}
-<small>D key or triple-tap logo to toggle</small>`;
+<small>D key / triple-tap logo to toggle</small>`;
 }
 
 // ═══════════════════════════════════════════════════════
