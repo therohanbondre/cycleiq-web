@@ -490,3 +490,20 @@ html, body {
   margin: 4px 0;
   min-height: 1.2em;
 }
+
+/* ── Result action buttons ── */
+.result-actions { width: 100%; justify-content: center; }
+.result-btn {
+  flex: 1;
+  max-width: 130px;
+  padding: 8px 14px;
+  border-radius: 20px;
+  border: none;
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: transform 0.1s;
+}
+.result-btn:active { transform: scale(0.95); }
+.result-btn-retake { background: var(--purple); color: white; }
+.result-btn-back   { background: rgba(255,255,255,0.15); color: white; border: 1px solid rgba(255,255,255,0.3); }

@@ -256,6 +256,13 @@ function cssRegionToCam(map, px, py, pw, ph) {
 
 async function startCamera() {
   notify("Starting camera…", 2);
+
+  // Ping the backend health endpoint in the background so the Render
+  // free-tier instance is warm by the time the user captures an image.
+  fetch(`${API_BASE}/health`, { method: "GET" })
+    .then(r => console.log(`[WakeUp] Backend ping: ${r.status}`))
+    .catch(e => console.log(`[WakeUp] Backend not responding yet: ${e.message}`));
+
   try {
     stream = await navigator.mediaDevices.getUserMedia({
       video: {
@@ -572,16 +579,16 @@ async function executeCaptureAndAnalyse() {
   analysing       = true;
   diag.capturing  = true;
   diag.blobSize   = 0;
-  diag.apiStatus  = "validating…";
+  diag.apiStatus  = "capturing…";
   diag.evalStatus = "—";
   diag.lastError  = "";
 
   analysingOverlay.classList.add("show");
-  analysingLabel.textContent = "Capturing…";
+  analysingLabel.textContent = "Capturing image…";
   setShutterLoading(true);
 
   try {
-    // ── STEP 1: Freeze frame at full camera resolution ──
+    // ── STEP 1: Freeze frame ───────────────────────────
     const W = video.videoWidth;
     const H = video.videoHeight;
 
@@ -602,13 +609,12 @@ async function executeCaptureAndAnalyse() {
     console.log(`[Capture] Frame brightness: ${frameBrightness.toFixed(1)}`);
 
     if (frameBrightness < 5) {
+      analysingOverlay.classList.remove("show");
       notify("Captured frame is black — please try again", 3);
       return;
     }
 
-    // ── STEP 3: RUN VALIDATION GATE ────────────────────
-    //  validateCapturedImage() runs ALL 11 checks.
-    //  If it returns accepted:false → reject, do NOT call backend.
+    // ── STEP 3: Validation gate ────────────────────────
     analysingLabel.textContent = "Validating image…";
     diag.apiStatus = "validating…";
 
@@ -618,7 +624,7 @@ async function executeCaptureAndAnalyse() {
     diag.apiStatus = validation.accepted ? "validation ✓" : `rejected: ${validation.rejectionCode}`;
 
     if (!validation.accepted) {
-      // ── REJECTED — stop here, do NOT send to backend ──
+      analysingOverlay.classList.remove("show");
       notify(validation.rejectionReason, 5);
       hits = 0;
       setAligned(false, validation.rejectionReason);
@@ -626,21 +632,26 @@ async function executeCaptureAndAnalyse() {
     }
 
     // ── STEP 4: Convert to JPEG blob ───────────────────
-    analysingLabel.textContent = "Processing…";
+    analysingLabel.textContent = "Image captured ✓  Preparing analysis…";
+    diag.apiStatus = "encoding…";
+
     const blob = await new Promise((resolve, reject) => {
       captureCanvas.toBlob(b => {
-        if (!b)             reject(new Error("toBlob returned null"));
+        if (!b)                reject(new Error("toBlob returned null"));
         else if (b.size < 500) reject(new Error(`Blob too small: ${b.size} bytes`));
-        else                resolve(b);
+        else                   resolve(b);
       }, "image/jpeg", 0.92);
     });
 
     diag.blobSize = blob.size;
     console.log(`[Capture] Blob: ${(blob.size/1024).toFixed(1)} KB`);
 
-    // ── STEP 5: Send to backend with correct test type ──
-    analysingLabel.textContent = "Analysing…";
+    // ── STEP 5: Show "sending" state then post ─────────
+    analysingLabel.textContent = `Analysing ${currentTest} test…`;
     diag.apiStatus = "sending…";
+
+    // Give the UI a moment to repaint before the blocking fetch
+    await new Promise(r => setTimeout(r, 60));
 
     const result = await sendToBackend(blob, currentTest);
 
@@ -648,8 +659,11 @@ async function executeCaptureAndAnalyse() {
     diag.evalStatus = result.test_result || "?";
     console.log(`[Capture] Result: ${result.test_result} level=${result.hormone_level}`);
 
-    // ── STEP 6: Store and display ───────────────────────
+    // ── STEP 6: Store and display ──────────────────────
     saveResult(currentTest, result);
+
+    // Hide overlay BEFORE showing result card
+    analysingOverlay.classList.remove("show");
     showResult(result);
 
   } catch (e) {
@@ -657,10 +671,12 @@ async function executeCaptureAndAnalyse() {
     diag.lastError  = e.message;
     diag.apiStatus  = "✗ error";
     diag.evalStatus = "✗";
+    // handleApiError hides the overlay itself
     handleApiError(e);
   } finally {
     analysing       = false;
     diag.capturing  = false;
+    // Always restore shutter button, always ensure overlay is hidden
     analysingOverlay.classList.remove("show");
     setShutterLoading(false);
   }
@@ -733,13 +749,28 @@ async function sendToBackend(blob, hormoneType) {
   form.append("file", blob, `scan_${hormoneType.toLowerCase()}.jpg`);
   form.append("hormone_type", hormoneType);
 
+  // ── Timeout wrapper — Render free tier cold-starts take up to 50s ──
+  const TIMEOUT_MS = 60000; // 60 seconds
+  const controller = new AbortController();
+  const timeoutId  = setTimeout(() => controller.abort(), TIMEOUT_MS);
+
   let res;
   try {
-    res = await fetch(`${API_BASE}/analyze`, { method: "POST", body: form });
+    res = await fetch(`${API_BASE}/analyze`, {
+      method: "POST",
+      body: form,
+      signal: controller.signal,
+    });
   } catch (err) {
+    clearTimeout(timeoutId);
+    if (err.name === "AbortError") {
+      console.error("[API] Request timed out after", TIMEOUT_MS / 1000, "s");
+      throw new Error("TIMEOUT");
+    }
     console.error("[API] Network error:", err);
     throw new Error("NETWORK_ERROR");
   }
+  clearTimeout(timeoutId);
 
   console.log(`[API] Response: ${res.status} ${res.statusText}`);
 
@@ -755,16 +786,25 @@ async function sendToBackend(blob, hormoneType) {
 }
 
 function handleApiError(e) {
-  if (e.message === "NETWORK_ERROR") {
-    notify("Cannot reach evaluation server — check your connection", 5);
+  // Always hide overlay first so toast is visible
+  analysingOverlay.classList.remove("show");
+
+  if (e.message === "TIMEOUT") {
+    notify("Server is taking too long — it may be waking up. Please wait 30 s and try again.", 7);
+  } else if (e.message === "NETWORK_ERROR") {
+    notify("Cannot reach evaluation server — check your connection and try again.", 5);
   } else if (e.message === "HTTP_503") {
-    notify("Server is waking up — wait 30s and try again (free tier cold start)", 6);
-  } else if (e.message && e.message.startsWith("HTTP_")) {
-    notify(`Server error (${e.message}) — please try again`, 4);
+    notify("Server is starting up — please wait 30 seconds and tap Capture again.", 6);
+  } else if (e.message && e.message.startsWith("HTTP_5")) {
+    notify(`Server error — please try again (${e.message})`, 5);
+  } else if (e.message && e.message.startsWith("HTTP_4")) {
+    notify(`Request error — please retake the image (${e.message})`, 5);
   } else if (e.message && e.message.includes("toBlob")) {
-    notify("Image capture failed — please try again", 4);
+    notify("Image capture failed — please try again.", 4);
+  } else if (e.message && (e.message.includes("small") || e.message.includes("null"))) {
+    notify("Captured image was empty — please try again.", 4);
   } else {
-    notify("Analysis failed — please try again", 4);
+    notify("Analysis failed — please try again.", 4);
   }
 }
 
@@ -777,7 +817,14 @@ function showResult(result) {
   resultTestLbl.textContent = `${currentTest} test result`;
 
   const interpretEl = document.getElementById("result-interpret");
-  if (interpretEl) interpretEl.textContent = "";
+  if (interpretEl) { interpretEl.textContent = ""; interpretEl.style.color = ""; }
+
+  const qualityEl = document.getElementById("result-quality");
+  if (qualityEl) {
+    const q = result.image_quality_flag || "UNKNOWN";
+    qualityEl.textContent = `Image quality: ${q}`;
+    qualityEl.style.color = q === "GOOD" ? "#69f596" : "#ffc446";
+  }
 
   if (result.test_result !== "VALID") {
     resultValue.textContent = "Invalid — please retake";
@@ -999,6 +1046,18 @@ document.getElementById("btn-help-back").addEventListener("click", hideHelp);
 document.getElementById("btn-switch").addEventListener("click", switchTest);
 
 resultCard.addEventListener("click", () => { hideResult(); clearGalleryPreview(); });
+
+// Result card action buttons
+document.getElementById("btn-result-retake")?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  hideResult();
+  clearGalleryPreview();
+});
+document.getElementById("btn-result-back")?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  hideResult();
+  clearGalleryPreview();
+});
 
 document.addEventListener("keydown", e => {
   if (e.code === "Space")             { e.preventDefault(); capture(); }
