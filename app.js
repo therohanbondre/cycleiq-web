@@ -257,11 +257,19 @@ function cssRegionToCam(map, px, py, pw, ph) {
 async function startCamera() {
   notify("Starting camera…", 2);
 
-  // Ping the backend health endpoint in the background so the Render
-  // free-tier instance is warm by the time the user captures an image.
-  fetch(`${API_BASE}/health`, { method: "GET" })
-    .then(r => console.log(`[WakeUp] Backend ping: ${r.status}`))
-    .catch(e => console.log(`[WakeUp] Backend not responding yet: ${e.message}`));
+  // Pre-warm: ping backend health AND pre-load validator templates in parallel.
+  // Both are fire-and-forget — capture will not wait for them.
+  Promise.all([
+    fetch(`${API_BASE}/health`, { method: "GET" })
+      .then(r => console.log(`[WakeUp] Backend: ${r.status}`))
+      .catch(e => console.log(`[WakeUp] Backend not ready: ${e.message}`)),
+    // Pre-load NCC reference templates so first capture doesn't pay the network cost
+    typeof loadTemplate === "function"
+      ? Promise.all([loadTemplate("cassette_lh.png"), loadTemplate("cassette_fsh.png")])
+          .then(() => console.log("[WakeUp] Templates cached"))
+          .catch(() => {})
+      : Promise.resolve(),
+  ]);
 
   try {
     stream = await navigator.mediaDevices.getUserMedia({
@@ -567,14 +575,20 @@ async function capture() {
 //  sendToBackend() is ever called.
 // ═══════════════════════════════════════════════════════
 
+// Max upload dimensions — the backend resizes to 100×400 internally.
+// Sending at >800px wide only wastes bandwidth; lines are still readable at 800px.
+const MAX_UPLOAD_PX = 800;
+
 async function executeCaptureAndAnalyse() {
   if (analysing) return;
 
-  // Final camera check
   if (!stream || video.readyState < 2 || !video.videoWidth || !video.videoHeight) {
     notify("Camera lost — please restart", 3);
     return;
   }
+
+  // Unique scan ID for log correlation with backend
+  const scanId = Math.random().toString(36).slice(2, 8).toUpperCase();
 
   analysing       = true;
   diag.capturing  = true;
@@ -587,6 +601,8 @@ async function executeCaptureAndAnalyse() {
   analysingLabel.textContent = "Capturing image…";
   setShutterLoading(true);
 
+  const t0 = performance.now();
+
   try {
     // ── STEP 1: Freeze frame ───────────────────────────
     const W = video.videoWidth;
@@ -595,18 +611,17 @@ async function executeCaptureAndAnalyse() {
     const captureCanvas = document.createElement("canvas");
     captureCanvas.width  = W;
     captureCanvas.height = H;
-    const captureCtx = captureCanvas.getContext("2d");
-    captureCtx.drawImage(video, 0, 0, W, H);
+    captureCanvas.getContext("2d").drawImage(video, 0, 0, W, H);
 
-    console.log(`[Capture] Frame drawn: ${W}x${H}`);
+    const t1 = performance.now();
+    console.log(`[${scanId}] CAPTURE  frame=${W}x${H}  t=${Math.round(t1-t0)}ms`);
 
     // ── STEP 2: Verify frame is not empty ──────────────
-    const sampleData = captureCtx.getImageData(
+    const sampleData = captureCanvas.getContext("2d").getImageData(
       Math.floor(W * 0.3), Math.floor(H * 0.3),
       Math.floor(W * 0.4), Math.floor(H * 0.4)
     ).data;
     const frameBrightness = avgLum(sampleData, 8);
-    console.log(`[Capture] Frame brightness: ${frameBrightness.toFixed(1)}`);
 
     if (frameBrightness < 5) {
       analysingOverlay.classList.remove("show");
@@ -619,8 +634,8 @@ async function executeCaptureAndAnalyse() {
     diag.apiStatus = "validating…";
 
     const validation = await validateCapturedImage(captureCanvas, currentTest);
-
-    console.log(`[Capture] Validation: accepted=${validation.accepted} code=${validation.rejectionCode} type=${validation.detectedTestType}`);
+    const t3 = performance.now();
+    console.log(`[${scanId}] VALIDATE accepted=${validation.accepted} code=${validation.rejectionCode} t=${Math.round(t3-t1)}ms`);
     diag.apiStatus = validation.accepted ? "validation ✓" : `rejected: ${validation.rejectionCode}`;
 
     if (!validation.accepted) {
@@ -631,52 +646,63 @@ async function executeCaptureAndAnalyse() {
       return;
     }
 
-    // ── STEP 4: Convert to JPEG blob ───────────────────
+    // ── STEP 4: Resize and encode to JPEG ──────────────
+    // Downscale to MAX_UPLOAD_PX on the longest side before encoding.
+    // The backend resizes to 100×400 immediately — sending 1280px wastes bandwidth.
     analysingLabel.textContent = "Image captured ✓  Preparing analysis…";
     diag.apiStatus = "encoding…";
 
+    const uploadCanvas = (() => {
+      const scale = Math.min(1.0, MAX_UPLOAD_PX / Math.max(W, H));
+      if (scale >= 1.0) return captureCanvas;   // already small enough
+      const uc = document.createElement("canvas");
+      uc.width  = Math.round(W * scale);
+      uc.height = Math.round(H * scale);
+      uc.getContext("2d").drawImage(captureCanvas, 0, 0, uc.width, uc.height);
+      return uc;
+    })();
+
     const blob = await new Promise((resolve, reject) => {
-      captureCanvas.toBlob(b => {
+      uploadCanvas.toBlob(b => {
         if (!b)                reject(new Error("toBlob returned null"));
         else if (b.size < 500) reject(new Error(`Blob too small: ${b.size} bytes`));
         else                   resolve(b);
-      }, "image/jpeg", 0.92);
+      }, "image/jpeg", 0.88);   // 0.88 quality — still crisp for line reading
     });
 
     diag.blobSize = blob.size;
-    console.log(`[Capture] Blob: ${(blob.size/1024).toFixed(1)} KB`);
+    const t4 = performance.now();
+    console.log(`[${scanId}] ENCODE  ${uploadCanvas.width}x${uploadCanvas.height}  ${(blob.size/1024).toFixed(0)}KB  t=${Math.round(t4-t3)}ms`);
 
-    // ── STEP 5: Show "sending" state then post ─────────
+    // ── STEP 5: Send to backend ─────────────────────────
     analysingLabel.textContent = `Analysing ${currentTest} test…`;
     diag.apiStatus = "sending…";
 
-    // Give the UI a moment to repaint before the blocking fetch
-    await new Promise(r => setTimeout(r, 60));
+    await new Promise(r => setTimeout(r, 40));   // let UI repaint
 
     const result = await sendToBackend(blob, currentTest);
+    const t5 = performance.now();
+    console.log(`[${scanId}] BACKEND  result=${result.test_result}  level=${result.hormone_level}  t=${Math.round(t5-t4)}ms  total=${Math.round(t5-t0)}ms`);
 
     diag.apiStatus  = "✓ received";
     diag.evalStatus = result.test_result || "?";
-    console.log(`[Capture] Result: ${result.test_result} level=${result.hormone_level}`);
 
     // ── STEP 6: Store and display ──────────────────────
     saveResult(currentTest, result);
-
-    // Hide overlay BEFORE showing result card
     analysingOverlay.classList.remove("show");
     showResult(result);
 
+    console.log(`[${scanId}] RENDER  total=${Math.round(performance.now()-t0)}ms`);
+
   } catch (e) {
-    console.error("[Capture] Error:", e);
+    console.error(`[${scanId}] ERROR  ${e.message}`);
     diag.lastError  = e.message;
     diag.apiStatus  = "✗ error";
     diag.evalStatus = "✗";
-    // handleApiError hides the overlay itself
     handleApiError(e);
   } finally {
     analysing       = false;
     diag.capturing  = false;
-    // Always restore shutter button, always ensure overlay is hidden
     analysingOverlay.classList.remove("show");
     setShutterLoading(false);
   }

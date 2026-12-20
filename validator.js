@@ -105,7 +105,15 @@ async function loadTemplate(name) {
   return new Promise((resolve) => {
     const img = new Image();
     img.crossOrigin = "anonymous";
+
+    // 10-second timeout — if assets aren't cached, don't block validation forever
+    const timeout = setTimeout(() => {
+      console.warn(`[Validator] Template load timed out: ${name}`);
+      resolve(null);
+    }, 10000);
+
     img.onload = () => {
+      clearTimeout(timeout);
       const c = document.createElement("canvas");
       c.width  = img.naturalWidth;
       c.height = img.naturalHeight;
@@ -114,6 +122,7 @@ async function loadTemplate(name) {
       resolve(c);
     };
     img.onerror = () => {
+      clearTimeout(timeout);
       console.warn(`[Validator] Could not load template: ${name}`);
       resolve(null);
     };
