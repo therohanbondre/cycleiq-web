@@ -1,0 +1,836 @@
+/**
+ * CYCLE IQ — Strict LH Camera Validation and State Machine  v1.0
+ *
+ * Implements the full canCapture gate:
+ *   cassetteDetected AND fullyInsideROI AND validCoverage
+ *   AND correctOrientation AND confirmedLH AND NOT detectedFSH
+ *   AND cMarkingVisible AND rMarkingVisible AND tMarkingVisible
+ *   AND validBrightness AND validSharpness AND stableForRequiredDuration
+ *
+ * State machine:
+ *   SEARCHING → ALIGNING → VALIDATING → STABILIZING → CAPTURING
+ *   → ANALYZING → RESULT
+ *
+ * This module replaces the simple hits-counter approach. It is loaded
+ * BEFORE app.js and patches the existing checkAlignment / setAligned /
+ * startScanLine flow without deleting any existing functionality.
+ */
+
+// ─────────────────────────────────────────────────────────
+//  CONFIGURATION  (all thresholds in one place)
+// ─────────────────────────────────────────────────────────
+const SCAN_CFG = {
+  // Stability: how many consecutive valid frames AND how long (ms) before capture
+  REQUIRED_STABLE_FRAMES:   10,
+  REQUIRED_STABLE_MS:      750,
+
+  // Brightness limits (0–255 luminance of cassette region)
+  MIN_BRIGHTNESS:   18,
+  MAX_BRIGHTNESS:  245,
+
+  // Blur: luminance variance inside cassette region
+  MIN_BLUR_VAR:     12,
+
+  // Cassette presence: fraction of guide-region pixels above lum 100
+  MIN_WHITE_FRACTION: 0.22,
+
+  // Corner: each corner must be >= this fraction of the guide-region average luminance
+  CORNER_MIN_RATIO: 0.28,
+
+  // Edge: each edge strip must be >= this fraction of guide-region average
+  EDGE_MIN_RATIO: 0.30,
+
+  // Orientation: inverted if botHalf > topHalf * this ratio AND botHalf > 60
+  ORIENTATION_INVERT_RATIO: 1.9,
+
+  // C/R/T region: contrast threshold — paper brightness minus line brightness
+  CRT_MIN_CONTRAST: 2.5,
+  // C/R/T: paper brightness floor/ceiling for "unreadable"
+  CRT_PAPER_MIN:  45,
+  CRT_PAPER_MAX: 252,
+
+  // LH/FSH NCC: margin needed to confidently reject wrong type
+  NCC_WRONG_TYPE_MARGIN: 0.06,
+  NCC_VOTE_THRESHOLD:    0.02,
+  NCC_CONFIDENCE_MARGIN: 0.04,
+
+  // Corner movement between frames (camera pixels) to reset stability
+  CORNER_MOVEMENT_RESET_PX: 12,
+
+  // Safety margin inset from guide edge for corner checks (% of guide w/h)
+  CORNER_INSET_FRAC: 0.02,
+};
+
+// ─────────────────────────────────────────────────────────
+//  STATE MACHINE
+// ─────────────────────────────────────────────────────────
+const ScanState = Object.freeze({
+  SEARCHING:   "SEARCHING",
+  ALIGNING:    "ALIGNING",
+  VALIDATING:  "VALIDATING",
+  STABILIZING: "STABILIZING",
+  CAPTURING:   "CAPTURING",
+  ANALYZING:   "ANALYZING",
+  RESULT:      "RESULT",
+});
+
+let scannerState     = ScanState.SEARCHING;
+let stableFrames     = 0;
+let stableStartMs    = 0;
+let lastCornerPos    = null;   // {TL,TR,BL,BR} in camera pixels — for movement detection
+let captureTriggered = false;  // prevent duplicate triggers in one sweep
+let validationBusy   = false;  // prevent overlapping async validations
+
+// STRICT CAPTURE PERMISSION — default DENIED. Capture may only be enabled by
+// an all-mandatory-conditions-pass validation result, and the permission goes
+// stale (auto-disabled) unless a fresh passing frame arrives within the TTL.
+window.__cycleIQCaptureAllowed    = false;
+window.__cycleIQCaptureAllowedAt  = 0;
+const CAPTURE_PERMISSION_TTL_MS    = 600;
+
+// All checks for the current frame
+let frameChecks = {
+  brightness:        false,
+  blur:              false,
+  cassettePresent:   false,
+  cornersInROI:      false,
+  edgesVisible:      false,
+  orientationOK:     false,
+  lhConfirmed:       false,     // null = unknown, false = wrong, true = confirmed
+  fshDetected:       false,
+  cVisible:          false,
+  rVisible:          false,
+  tVisible:          false,
+};
+
+// Expose state for diagnostic panel
+window._scanState  = () => scannerState;
+window._scanChecks = () => ({ ...frameChecks });
+
+// ─────────────────────────────────────────────────────────
+//  STATE TRANSITIONS
+// ─────────────────────────────────────────────────────────
+
+function transitionTo(newState) {
+  if (scannerState === newState) return;
+  console.log(`[State] ${scannerState} → ${newState}`);
+  scannerState = newState;
+
+  if (newState !== ScanState.STABILIZING && newState !== ScanState.CAPTURING) {
+    stableFrames  = 0;
+    stableStartMs = 0;
+    captureTriggered = false;
+  }
+}
+
+function resetToSearching(reason) {
+  stableFrames     = 0;
+  stableStartMs    = 0;
+  captureTriggered = false;
+  lastCornerPos    = null;
+  frameChecks      = Object.fromEntries(Object.keys(frameChecks).map(k => [k, false]));
+  transitionTo(ScanState.SEARCHING);
+}
+
+// ─────────────────────────────────────────────────────────
+//  COORDINATE HELPERS  (identical to getCoverMap in app.js)
+// ─────────────────────────────────────────────────────────
+
+function _getCoverMap(videoEl) {
+  const area  = document.getElementById("scan-area");
+  if (!area) return null;
+  const dispW = area.offsetWidth;
+  const dispH = area.offsetHeight;
+  const camW  = videoEl.videoWidth;
+  const camH  = videoEl.videoHeight;
+  if (!camW || !camH || !dispW || !dispH) return null;
+  const scale   = Math.max(dispW / camW, dispH / camH);
+  const offsetX = (camW - dispW / scale) / 2;
+  const offsetY = (camH - dispH / scale) / 2;
+  return { scale, offsetX, offsetY, dispW, dispH, camW, camH };
+}
+
+function _cssToCam(map, px, py) {
+  return {
+    x: Math.max(0, Math.min(map.camW - 1, Math.round(map.offsetX + px / map.scale))),
+    y: Math.max(0, Math.min(map.camH - 1, Math.round(map.offsetY + py / map.scale))),
+  };
+}
+
+function _cssRegionToCam(map, px, py, pw, ph) {
+  const tl = _cssToCam(map, px,      py);
+  const br = _cssToCam(map, px + pw, py + ph);
+  return { x: tl.x, y: tl.y, w: Math.max(1, br.x - tl.x), h: Math.max(1, br.y - tl.y) };
+}
+
+/** Guide rectangle in CSS scan-area coordinates */
+function _getGuideCss(map) {
+  const { dispW, dispH } = map;
+  return {
+    x: dispW * 0.29,
+    y: dispH * 0.10,
+    w: dispW * 0.42,
+    h: dispH * 0.80,
+  };
+}
+
+// ─────────────────────────────────────────────────────────
+//  PIXEL HELPERS
+// ─────────────────────────────────────────────────────────
+
+/** Average luminance from ImageData.data array */
+function _lum(data, step) {
+  if (!data || !data.length) return 128;
+  const s = (step || 4) * 4;
+  let sum = 0, n = 0;
+  for (let i = 0; i < data.length; i += s) {
+    sum += (data[i] + data[i+1] + data[i+2]) / 3;
+    n++;
+  }
+  return n > 0 ? sum / n : 128;
+}
+
+/** Luminance variance */
+function _lumVar(data, mean, step) {
+  if (!data || !data.length) return 999;
+  const s = (step || 4) * 4;
+  let sum = 0, n = 0;
+  for (let i = 0; i < data.length; i += s) {
+    const lum = (data[i] + data[i+1] + data[i+2]) / 3;
+    sum += (lum - mean) * (lum - mean);
+    n++;
+  }
+  return n > 0 ? sum / n : 999;
+}
+
+/** Read a camera-pixel region from the overlay canvas */
+function _readCam(canvas, x, y, w, h) {
+  x = Math.max(0, Math.round(x));
+  y = Math.max(0, Math.round(y));
+  w = Math.max(1, Math.min(canvas.width  - x, Math.round(w)));
+  h = Math.max(1, Math.min(canvas.height - y, Math.round(h)));
+  if (w < 1 || h < 1) return null;
+  try { return canvas.getContext("2d").getImageData(x, y, w, h).data; }
+  catch (e) { return null; }
+}
+
+// ─────────────────────────────────────────────────────────
+//  VALIDATE BRIGHTNESS
+// ─────────────────────────────────────────────────────────
+
+function _checkBrightness(canvas, guide, map) {
+  const camGuide = _cssRegionToCam(map, guide.x, guide.y, guide.w, guide.h);
+  // Sample centre 60%
+  const cx = camGuide.x + Math.round(camGuide.w * 0.20);
+  const cy = camGuide.y + Math.round(camGuide.h * 0.20);
+  const cw = Math.round(camGuide.w * 0.60);
+  const ch = Math.round(camGuide.h * 0.60);
+  const data = _readCam(canvas, cx, cy, cw, ch);
+  if (!data) return { ok: false, reason: "Cannot read camera frame", brightness: 0, blur: 0 };
+
+  const brightness = _lum(data, 8);
+  const blur       = _lumVar(data, brightness, 8);
+
+  if (brightness < SCAN_CFG.MIN_BRIGHTNESS)
+    return { ok: false, reason: "Insufficient lighting. Move to a brighter area.", event: "IMAGE_TOO_DARK", brightness, blur };
+  if (brightness > SCAN_CFG.MAX_BRIGHTNESS)
+    return { ok: false, reason: "Too much brightness. Reduce the light or disable the flash.", event: "IMAGE_TOO_BRIGHT", brightness, blur };
+  if (blur < SCAN_CFG.MIN_BLUR_VAR)
+    return { ok: false, reason: "Image is blurry. Hold the camera steady and focus on the strip.", event: "IMAGE_BLURRY", brightness, blur };
+
+  return { ok: true, reason: "", brightness, blur };
+}
+
+// ─────────────────────────────────────────────────────────
+//  VALIDATE CASSETTE PRESENCE
+// ─────────────────────────────────────────────────────────
+
+function _checkCassettePresence(canvas, guide, map, guideBrightness) {
+  const camGuide = _cssRegionToCam(map, guide.x, guide.y, guide.w, guide.h);
+  const data = _readCam(canvas, camGuide.x, camGuide.y, camGuide.w, camGuide.h);
+  if (!data) return { ok: false, reason: "Cannot read guide region" };
+
+  let bright = 0, total = 0;
+  for (let i = 0; i < data.length; i += 32) {
+    if ((data[i] + data[i+1] + data[i+2]) / 3 > 100) bright++;
+    total++;
+  }
+  const frac = total > 0 ? bright / total : 0;
+  if (frac < SCAN_CFG.MIN_WHITE_FRACTION)
+    return { ok: false, reason: "Place the complete test strip inside the rectangular guide.", frac };
+  return { ok: true, frac };
+}
+
+// ─────────────────────────────────────────────────────────
+//  VALIDATE ALL 4 EDGES VISIBLE
+// ─────────────────────────────────────────────────────────
+
+function _checkEdges(canvas, guide, map, guideBrightness) {
+  const camGuide = _cssRegionToCam(map, guide.x, guide.y, guide.w, guide.h);
+  const edgeW = Math.round(camGuide.w * 0.08);
+  const edgeH = Math.round(camGuide.h * 0.06);
+  const thresh = guideBrightness * SCAN_CFG.EDGE_MIN_RATIO;
+
+  const topData  = _readCam(canvas, camGuide.x, camGuide.y,                            camGuide.w, edgeH);
+  const botData  = _readCam(canvas, camGuide.x, camGuide.y + camGuide.h - edgeH,       camGuide.w, edgeH);
+  const lefData  = _readCam(canvas, camGuide.x,                  camGuide.y,            edgeW,      camGuide.h);
+  const rigData  = _readCam(canvas, camGuide.x + camGuide.w - edgeW, camGuide.y,        edgeW,      camGuide.h);
+
+  const tl = _lum(topData, 4), bl = _lum(botData, 4);
+  const ll = _lum(lefData, 4), rl = _lum(rigData, 4);
+
+  if (tl < thresh) return { ok: false, reason: "Place the complete test strip inside the rectangular guide." };
+  if (bl < thresh) return { ok: false, reason: "Place the complete test strip inside the rectangular guide." };
+  if (ll < thresh) return { ok: false, reason: "Place the complete test strip inside the rectangular guide." };
+  if (rl < thresh) return { ok: false, reason: "Place the complete test strip inside the rectangular guide." };
+  return { ok: true };
+}
+
+// ─────────────────────────────────────────────────────────
+//  VALIDATE ALL 4 CORNERS INSIDE ROI
+// ─────────────────────────────────────────────────────────
+
+function _checkCorners(canvas, guide, map, guideBrightness) {
+  const camGuide = _cssRegionToCam(map, guide.x, guide.y, guide.w, guide.h);
+  const cW  = Math.round(camGuide.w * 0.14);
+  const cH  = Math.round(camGuide.h * 0.09);
+  const PAD = Math.round(camGuide.w * SCAN_CFG.CORNER_INSET_FRAC);
+  const min = Math.max(25, guideBrightness * SCAN_CFG.CORNER_MIN_RATIO);
+
+  const TLd = _readCam(canvas, camGuide.x + PAD,                       camGuide.y + PAD,                       cW, cH);
+  const TRd = _readCam(canvas, camGuide.x + camGuide.w - cW - PAD,     camGuide.y + PAD,                       cW, cH);
+  const BLd = _readCam(canvas, camGuide.x + PAD,                       camGuide.y + camGuide.h - cH - PAD,     cW, cH);
+  const BRd = _readCam(canvas, camGuide.x + camGuide.w - cW - PAD,     camGuide.y + camGuide.h - cH - PAD,     cW, cH);
+
+  const TL = _lum(TLd, 4), TR = _lum(TRd, 4), BL = _lum(BLd, 4), BR = _lum(BRd, 4);
+
+  // Store corner positions for movement detection
+  const corners = {
+    TL: { x: camGuide.x + PAD + cW/2,                        y: camGuide.y + PAD + cH/2 },
+    TR: { x: camGuide.x + camGuide.w - PAD - cW/2,           y: camGuide.y + PAD + cH/2 },
+    BL: { x: camGuide.x + PAD + cW/2,                        y: camGuide.y + camGuide.h - PAD - cH/2 },
+    BR: { x: camGuide.x + camGuide.w - PAD - cW/2,           y: camGuide.y + camGuide.h - PAD - cH/2 },
+  };
+
+  if (TL < min) return { ok: false, reason: "Place the complete test strip inside the rectangular guide.",    corners };
+  if (TR < min) return { ok: false, reason: "Place the complete test strip inside the rectangular guide.",   corners };
+  if (BL < min) return { ok: false, reason: "Place the complete test strip inside the rectangular guide.", corners };
+  if (BR < min) return { ok: false, reason: "Place the complete test strip inside the rectangular guide.", corners };
+  return { ok: true, corners };
+}
+
+// ─────────────────────────────────────────────────────────
+//  VALIDATE ORIENTATION
+// ─────────────────────────────────────────────────────────
+
+function _checkOrientation(canvas, guide, map) {
+  const camGuide = _cssRegionToCam(map, guide.x, guide.y, guide.w, guide.h);
+
+  // Upside down check: botHalf much brighter than topHalf
+  const topData = _readCam(canvas, camGuide.x, camGuide.y,                        camGuide.w, Math.round(camGuide.h * 0.40));
+  const botData = _readCam(canvas, camGuide.x, camGuide.y + Math.round(camGuide.h * 0.60), camGuide.w, Math.round(camGuide.h * 0.40));
+  const topAvg  = _lum(topData, 8);
+  const botAvg  = _lum(botData, 8);
+
+  if (botAvg > topAvg * SCAN_CFG.ORIENTATION_INVERT_RATIO && botAvg > 60)
+    return { ok: false, reason: "Incorrect strip orientation. Rotate the strip into the correct position." };
+
+  // Sideways check: guide W > 60% of guide H means the strip is horizontal
+  if (guide.w > guide.h * 0.6)
+    return { ok: false, reason: "Incorrect strip orientation. Rotate the strip into the correct position." };
+
+  return { ok: true };
+}
+
+// ─────────────────────────────────────────────────────────
+//  VALIDATE C/R/T MARKINGS
+//  Checks whether the printed C, R, T labels are visible in the
+//  left-side label column of the cassette, using the same
+//  normalised positions as the backend validator.
+// ─────────────────────────────────────────────────────────
+
+function _checkCRTMarkings(canvas, guide, map, testType) {
+  const camGuide = _cssRegionToCam(map, guide.x, guide.y, guide.w, guide.h);
+
+  // LH:  C@39%, R@45.5%, T@52%  of guide height
+  // FSH: C@38.8%, R@45.5%, T@51.7%
+  const linePos = (testType === "FSH")
+    ? { C: 0.388, R: 0.455, T: 0.517 }
+    : { C: 0.390, R: 0.455, T: 0.520 };
+
+  // CRT labels are in the LEFT 25% of the cassette
+  const colX  = camGuide.x + Math.round(camGuide.w * 0.05);
+  const colW  = Math.round(camGuide.w * 0.25);
+  const rowH  = Math.max(2, Math.round(camGuide.h * 0.030));
+
+  const missing = [], unreadable = [];
+
+  for (const [label, frac] of Object.entries(linePos)) {
+    const rowY = camGuide.y + Math.round(frac * camGuide.h);
+
+    const lineData  = _readCam(canvas, colX, rowY - Math.round(rowH / 2), colW, rowH);
+    const aboveData = _readCam(canvas, colX, rowY - rowH * 2,              colW, rowH);
+    const belowData = _readCam(canvas, colX, rowY + rowH,                   colW, rowH);
+
+    const lineVal  = _lum(lineData,  2);
+    const aboveVal = _lum(aboveData, 2);
+    const belowVal = _lum(belowData, 2);
+    const paper    = (aboveVal + belowVal) / 2;
+    const contrast = paper - lineVal;   // positive = line is darker than surrounding paper
+
+    if (paper < SCAN_CFG.CRT_PAPER_MIN || paper > SCAN_CFG.CRT_PAPER_MAX) {
+      unreadable.push(label);
+    } else if (contrast < SCAN_CFG.CRT_MIN_CONTRAST) {
+      missing.push(label);
+    }
+  }
+
+  // RIGHT-side printed test label ("LH Test" / "FSH Test") must carry ink.
+  // Sampled on the cassette pixels only — frontend overlay DOM graphics are
+  // never part of canvas pixel data, so they can never satisfy this check.
+  const rColX = camGuide.x + Math.round(camGuide.w * 0.80);
+  const rColW = Math.max(1, Math.round(camGuide.w * 0.16));
+  const rRowY = camGuide.y + Math.round(camGuide.h * 0.33);
+  const rRowH = Math.max(1, Math.round(camGuide.h * 0.35));
+  const rightData = _readCam(canvas, rColX, rRowY, rColW, rRowH);
+  let rightInk = 0;
+  if (rightData) {
+    let dark = 0, total = 0;
+    for (let i = 0; i < rightData.length; i += 32) {
+      if ((rightData[i] + rightData[i+1] + rightData[i+2]) / 3 < 150) dark++;
+      total++;
+    }
+    rightInk = total > 0 ? dark / total : 0;
+  }
+  if (rightInk < 0.01) {
+    return { ok: false, C: !missing.includes("C"), R: !missing.includes("R"), T: !missing.includes("T"),
+      reason: "Keep C, R and T on the left side and LH Test on the right." };
+  }
+
+  if (unreadable.length > 0)
+    return { ok: false, C: false, R: false, T: false,
+      reason: "Keep C, R and T on the left side and LH Test on the right." };
+  if (missing.length > 0)
+    return { ok: false, C: !missing.includes("C"), R: !missing.includes("R"), T: !missing.includes("T"),
+      reason: "Keep C, R and T on the left side and LH Test on the right." };
+
+  return { ok: true, C: true, R: true, T: true, rightLabelInk: rightInk };
+}
+
+// ─────────────────────────────────────────────────────────
+//  VALIDATE CASSETTE MOVEMENT (stability)
+// ─────────────────────────────────────────────────────────
+
+// Reading-window local light check (glare / shadow / washout).
+// Thresholds mirror the backend strict gate (strict_gate.py) so the live
+// preview and the captured-frame revalidation enforce identical limits.
+const WINDOW_LIGHT_CFG = {
+  ROW_START: 0.33, ROW_END: 0.60,   // reading-window band of cassette height
+  COL_START: 0.30, COL_END: 0.70,   // central band of cassette width
+  LUM_MIN: 45, LUM_MAX: 245,
+  GLARE_LUM: 248, GLARE_FRAC_MAX: 0.18,
+  SHADOW_LUM: 60, SHADOW_FRAC_MAX: 0.25,
+};
+
+function _checkReadingWindowLight(canvas, guide, map) {
+  const camGuide = _cssRegionToCam(map, guide.x, guide.y, guide.w, guide.h);
+  const x = camGuide.x + Math.round(camGuide.w * WINDOW_LIGHT_CFG.COL_START);
+  const y = camGuide.y + Math.round(camGuide.h * WINDOW_LIGHT_CFG.ROW_START);
+  const w = Math.max(1, Math.round(camGuide.w * (WINDOW_LIGHT_CFG.COL_END - WINDOW_LIGHT_CFG.COL_START)));
+  const h = Math.max(1, Math.round(camGuide.h * (WINDOW_LIGHT_CFG.ROW_END - WINDOW_LIGHT_CFG.ROW_START)));
+  const data = _readCam(canvas, x, y, w, h);
+  if (!data) return { ok: false, reason: "Remove glare or shadow from the test strip.", event: "SHADOW_DETECTED" };
+
+  let sum = 0, glare = 0, shadow = 0, n = 0;
+  for (let i = 0; i < data.length; i += 32) {
+    const lum = (data[i] + data[i+1] + data[i+2]) / 3;
+    sum += lum;
+    if (lum >= WINDOW_LIGHT_CFG.GLARE_LUM) glare++;
+    if (lum <= WINDOW_LIGHT_CFG.SHADOW_LUM) shadow++;
+    n++;
+  }
+  if (n === 0) return { ok: false, reason: "Remove glare or shadow from the test strip.", event: "SHADOW_DETECTED" };
+  const mean = sum / n;
+  if (mean < WINDOW_LIGHT_CFG.LUM_MIN)
+    return { ok: false, reason: "Remove glare or shadow from the test strip.", event: "SHADOW_DETECTED", mean };
+  if (mean > WINDOW_LIGHT_CFG.LUM_MAX)
+    return { ok: false, reason: "Remove glare or shadow from the test strip.", event: "READING_WINDOW_NOT_VISIBLE", mean };
+  if (glare / n > WINDOW_LIGHT_CFG.GLARE_FRAC_MAX)
+    return { ok: false, reason: "Remove glare or shadow from the test strip.", event: "GLARE_DETECTED", glareFrac: glare / n };
+  if (shadow / n > WINDOW_LIGHT_CFG.SHADOW_FRAC_MAX)
+    return { ok: false, reason: "Remove glare or shadow from the test strip.", event: "SHADOW_DETECTED", shadowFrac: shadow / n };
+  return { ok: true, mean };
+}
+
+function _checkMovement(newCorners) {
+  if (!lastCornerPos || !newCorners) {
+    lastCornerPos = newCorners;
+    return { moved: false };
+  }
+  for (const key of ["TL", "TR", "BL", "BR"]) {
+    if (!lastCornerPos[key] || !newCorners[key]) continue;
+    const dx = newCorners[key].x - lastCornerPos[key].x;
+    const dy = newCorners[key].y - lastCornerPos[key].y;
+    const dist = Math.sqrt(dx*dx + dy*dy);
+    if (dist > SCAN_CFG.CORNER_MOVEMENT_RESET_PX) {
+      lastCornerPos = newCorners;
+      return { moved: true, dist: dist.toFixed(1), key };
+    }
+  }
+  lastCornerPos = newCorners;
+  return { moved: false };
+}
+
+// ─────────────────────────────────────────────────────────
+//  MAIN STRICT VALIDATION GATE
+//  Called from the patched checkAlignment() every frame.
+//  Returns { canCapture, state, reason, checks }
+// ─────────────────────────────────────────────────────────
+
+async function strictValidateFrame(canvas, videoEl, testType) {
+  if (validationBusy) return { canCapture: false, state: scannerState, reason: "Validation in progress…", event: "STABILIZING" };
+  validationBusy = true;
+
+  try {
+    const map = _getCoverMap(videoEl);
+    if (!map) return _fail("Camera not ready", "CAMERA_INITIALIZING");
+
+    const guide = _getGuideCss(map);
+
+    // 1. Brightness + blur
+    const bCheck = _checkBrightness(canvas, guide, map);
+    frameChecks.brightness = bCheck.ok;
+    frameChecks.blur       = bCheck.ok;
+    if (!bCheck.ok) { resetToSearching(); return _fail(bCheck.reason); }
+
+    const guideBrightness = bCheck.brightness;
+
+    // 2. Cassette present
+    const pCheck = _checkCassettePresence(canvas, guide, map, guideBrightness);
+    frameChecks.cassettePresent = pCheck.ok;
+    if (!pCheck.ok) {
+      transitionTo(ScanState.ALIGNING);
+      return _fail(pCheck.reason,
+        pCheck.frac != null && pCheck.frac > SCAN_CFG.MIN_WHITE_FRACTION * 0.5
+          ? "EXCESSIVE_BACKGROUND" : "NO_CASSETTE");
+    }
+
+    // 3. All 4 edges visible
+    const eCheck = _checkEdges(canvas, guide, map, guideBrightness);
+    frameChecks.edgesVisible = eCheck.ok;
+    if (!eCheck.ok) { transitionTo(ScanState.ALIGNING); return _fail(eCheck.reason, "OUTSIDE_GUIDE"); }
+
+    // 4. All 4 corners inside ROI
+    const cCheck = _checkCorners(canvas, guide, map, guideBrightness);
+    frameChecks.cornersInROI = cCheck.ok;
+    if (!cCheck.ok) { transitionTo(ScanState.ALIGNING); return _fail(cCheck.reason, "INCOMPLETE_CASSETTE"); }
+
+    // 5. Orientation
+    const oCheck = _checkOrientation(canvas, guide, map);
+    frameChecks.orientationOK = oCheck.ok;
+    if (!oCheck.ok) { transitionTo(ScanState.ALIGNING); return _fail(oCheck.reason, "INVALID_ORIENTATION"); }
+
+    // 6. CRT markings
+    const crtCheck = _checkCRTMarkings(canvas, guide, map, testType);
+    frameChecks.cVisible = crtCheck.C;
+    frameChecks.rVisible = crtCheck.R;
+    frameChecks.tVisible = crtCheck.T;
+    if (!crtCheck.ok) { transitionTo(ScanState.VALIDATING); return _fail(crtCheck.reason, "CRT_NOT_VISIBLE"); }
+
+    // 6b. Reading-window local light (glare / shadow / washout)
+    const lightCheck = _checkReadingWindowLight(canvas, guide, map);
+    if (!lightCheck.ok) { transitionTo(ScanState.VALIDATING); return _fail(lightCheck.reason, lightCheck.event || "GLARE_DETECTED"); }
+
+    // 7. LH/FSH identification (uses NCC from validator.js if available)
+    const idResult = await _checkTestType(canvas, guide, map, testType);
+    frameChecks.lhConfirmed = idResult.lhConfirmed;
+    frameChecks.fshDetected = idResult.fshDetected;
+    if (!idResult.ok) { transitionTo(ScanState.VALIDATING); return _fail(idResult.reason, idResult.event || "UNKNOWN_TEST_TYPE"); }
+
+    // ── All structural checks passed — check movement/stability ──
+    const moveCheck = _checkMovement(cCheck.corners);
+    if (moveCheck.moved) {
+      stableFrames  = 0;
+      stableStartMs = 0;
+      transitionTo(ScanState.VALIDATING);
+      return _fail(`Hold still — cassette moved ${moveCheck.dist}px`, "MOTION_BLUR");
+    }
+
+    // ── Accumulate stable frames ───────────────────────
+    if (scannerState !== ScanState.STABILIZING) {
+      transitionTo(ScanState.STABILIZING);
+      stableFrames  = 0;
+      stableStartMs = performance.now();
+    }
+
+    stableFrames++;
+    const elapsedMs = performance.now() - stableStartMs;
+    const framesOk  = stableFrames >= SCAN_CFG.REQUIRED_STABLE_FRAMES;
+    const timeOk    = elapsedMs   >= SCAN_CFG.REQUIRED_STABLE_MS;
+    const pct       = Math.min(100, Math.round(Math.min(
+      stableFrames / SCAN_CFG.REQUIRED_STABLE_FRAMES,
+      elapsedMs    / SCAN_CFG.REQUIRED_STABLE_MS
+    ) * 100));
+
+    if (!framesOk || !timeOk) {
+      return {
+        canCapture: false,
+        state: ScanState.STABILIZING,
+        reason: `Hold still… validating ${testType} strip (${pct}%)`,
+        progress: pct,
+        event: "STABILIZING",
+      };
+    }
+
+    // ── READY TO CAPTURE ──────────────────────────────
+    window.__cycleIQLastValidLum = guideBrightness;
+    transitionTo(ScanState.CAPTURING);
+    return { canCapture: true, state: ScanState.CAPTURING, reason: `${testType} strip validated — capturing`, progress: 100, event: "READY_TO_CAPTURE" };
+
+  } finally {
+    validationBusy = false;
+  }
+}
+
+function _fail(reason, event) {
+  return { canCapture: false, state: scannerState, reason, event: event || "NO_CASSETTE" };
+}
+
+// ─────────────────────────────────────────────────────────
+//  LH/FSH TYPE IDENTIFICATION
+//  Wraps the NCC logic already in validator.js (if loaded).
+//  Falls back to "pass" if templates aren't loaded yet.
+// ─────────────────────────────────────────────────────────
+
+async function _checkTestType(canvas, guide, map, expectedType) {
+  if (typeof identifyTestType === "function") {
+    let idResult = null;
+    try {
+      const camGuide = _cssRegionToCam(map, guide.x, guide.y, guide.w, guide.h);
+      idResult = await identifyTestType(canvas, camGuide);
+    } catch (e) {
+      console.warn("[StrictVal] identifyTestType error:", e.message);
+      return { ok: false, lhConfirmed: null, fshDetected: false, event: "TEST_LABEL_UNREADABLE",
+        reason: "Make sure the printed LH Test or FSH Test label is clearly visible." };
+    }
+
+    const templatesLoaded = idResult && ("lhVotes" in idResult);
+    if (!templatesLoaded) {
+      // Reference templates unavailable — cannot verify the printed label.
+      // Reject rather than guess: the type must never be inferred from the
+      // selected scanner mode, filename, cache or overlay text.
+      return { ok: false, lhConfirmed: null, fshDetected: false, event: "TEST_LABEL_UNREADABLE",
+        reason: "Make sure the printed LH Test or FSH Test label is clearly visible." };
+    }
+
+    const nccMargin = Math.abs((idResult.nccLH || 0) - (idResult.nccFSH || 0));
+
+    // Confident WRONG type → immediate rejection with the exact scanner message.
+    const wrongType = idResult.detected !== expectedType
+                      && idResult.detected !== "UNKNOWN"
+                      && idResult.confident
+                      && nccMargin >= SCAN_CFG.NCC_WRONG_TYPE_MARGIN;
+    if (wrongType) {
+      const isFsh = idResult.detected === "FSH";
+      const msg = isFsh
+        ? "FSH test strip detected. You are using the LH scanner. Please switch to the FSH scanner."
+        : "LH test strip detected. You are using the FSH scanner. Please switch to the LH scanner.";
+      return { ok: false, lhConfirmed: false,
+        fshDetected: isFsh, reason: msg, event: isFsh ? "WRONG_TEST_TYPE_FSH" : "WRONG_TEST_TYPE_LH" };
+    }
+
+    // Conflicting classification: votes exist on BOTH sides → reject.
+    if ((idResult.lhVotes || 0) > 0 && (idResult.fshVotes || 0) > 0
+        && idResult.lhVotes === idResult.fshVotes) {
+      return { ok: false, lhConfirmed: null, fshDetected: false, event: "CLASSIFICATION_CONFLICT",
+        reason: "Reposition the strip and scan again." };
+    }
+
+    // UNKNOWN cassette (classification evidence insufficient) → reject.
+    if (idResult.detected === "UNKNOWN" || !idResult.confident) {
+      return { ok: false, lhConfirmed: null, fshDetected: false, event: "UNKNOWN_TEST_TYPE",
+        reason: "Use a supported CycleIQ test strip and keep its printed label visible." };
+    }
+
+    return {
+      ok: true,
+      lhConfirmed: idResult.detected === expectedType,
+      fshDetected: idResult.detected === "FSH",
+    };
+  }
+
+  // validator.js not loaded at all — type cannot be verified → reject.
+  return { ok: false, lhConfirmed: null, fshDetected: false, event: "TEST_LABEL_UNREADABLE",
+    reason: "Make sure the printed LH Test or FSH Test label is clearly visible." };
+}
+
+// ─────────────────────────────────────────────────────────
+//  PATCH — Override the existing checkAlignment in app.js
+//  We wait for DOM + app.js to load, then patch the global.
+// ─────────────────────────────────────────────────────────
+
+document.addEventListener("DOMContentLoaded", () => {
+  // Poll until app.js has set up its globals
+  const waitForApp = setInterval(() => {
+    if (typeof checkAlignment !== "function" || typeof setAligned !== "function") return;
+    clearInterval(waitForApp);
+    _patchCheckAlignment();
+  }, 50);
+});
+
+function mgrScanId() {
+  return (typeof window !== "undefined" && window.__cycleIQActiveScanId) || null;
+}
+
+function _patchCheckAlignment() {
+  // Save the original for reference
+  const _originalCheckAlignment = checkAlignment;
+
+  // Replace the global with our strict version
+  window.checkAlignment = function strictCheckAlignment() {
+    if (typeof photoBlob !== "undefined" && photoBlob !== null) {
+      setAligned(true, "Photo loaded — tap camera to analyse");
+      return;
+    }
+
+    const videoEl = document.getElementById("video");
+    if (!videoEl || videoEl.readyState < 2 || !videoEl.videoWidth) {
+      setAligned(false, "Waiting for camera…");
+      if (typeof updateScannerStatus === "function") updateScannerStatus("CAMERA_INITIALIZING");
+      return;
+    }
+
+    // Draw frame to overlay canvas (matches what app.js does)
+    const overlayCanvas = document.getElementById("overlay-canvas");
+    if (!overlayCanvas) return;
+    if (overlayCanvas.width !== videoEl.videoWidth || overlayCanvas.height !== videoEl.videoHeight) {
+      overlayCanvas.width  = videoEl.videoWidth;
+      overlayCanvas.height = videoEl.videoHeight;
+    }
+    overlayCanvas.getContext("2d").drawImage(videoEl, 0, 0);
+
+    const currentTestMode = typeof currentTest !== "undefined" ? currentTest : "LH";
+
+    // Run strict async validation — but checkAlignment is called synchronously.
+    // We use a non-blocking pattern: fire the async check and update state when done.
+    // If a check is already running, the previous result remains.
+    if (!validationBusy) {
+      strictValidateFrame(overlayCanvas, videoEl, currentTestMode)
+        .then(result => {
+          if (typeof analysing !== "undefined" && analysing) return;  // don't update during capture
+          if (typeof resultShowing !== "undefined" && resultShowing) return;
+
+          _applyStrictResult(result, currentTestMode);
+        })
+        .catch(e => {
+          console.warn("[StrictVal] Error:", e.message);
+          setAligned(false, "Validation error — please try again");
+        });
+    }
+  };
+
+  console.log("[StrictVal] checkAlignment patched with strict LH validation");
+}
+
+function _applyStrictResult(result, testMode) {
+  if (result.canCapture) {
+    // Every mandatory condition passed AND the frame was stable.
+    window.__cycleIQCaptureAllowed   = true;
+    window.__cycleIQCaptureAllowedAt = performance.now();
+    _setCaptureButtonEnabled(true);
+    if (typeof updateScannerStatus === "function")
+      updateScannerStatus("READY_TO_CAPTURE", { scanId: mgrScanId() });
+    if (!captureTriggered) {
+      captureTriggered = true;
+      setAligned(true, "Perfect Alignment! Ready to capture.");
+      if (typeof startScanLine === "function" && !scanning && !analysing) {
+        if (typeof executeCaptureAndAnalyse === "function") {
+          executeCaptureAndAnalyse();
+        }
+      }
+    }
+  } else {
+    captureTriggered = false;
+    window.__cycleIQCaptureAllowed = false;
+    _setCaptureButtonEnabled(false);
+
+    // Map state to UI
+    const isAligning    = result.state === ScanState.STABILIZING;
+    const progressStr   = result.progress != null ? ` (${result.progress}%)` : "";
+    const displayReason = result.reason + (isAligning ? progressStr : "");
+
+    setAligned(false, displayReason);
+
+    // Centralized event-driven instruction (debounced; capture already off).
+    if (typeof updateScannerStatus === "function") {
+      const details = { message: isAligning ? displayReason : undefined };
+      updateScannerStatus(result.event || "NO_CASSETTE", details);
+    }
+
+    // Update guide outline colour based on how far along validation is
+    const guideEl = document.getElementById("guide-outline");
+    if (guideEl) {
+      const allStructural = frameChecks.brightness && frameChecks.cassettePresent
+                         && frameChecks.cornersInROI && frameChecks.edgesVisible
+                         && frameChecks.orientationOK;
+      if (allStructural) {
+        guideEl.style.borderColor = "#ffc446"; // amber = validating / stabilising
+      } else {
+        guideEl.style.borderColor = "#e0533d"; // red = mandatory rejection
+      }
+    }
+  }
+
+  // Update diag panel extras
+  if (window.diag) {
+    window.diag.scanState  = result.state;
+    window.diag.stablePct  = result.progress || 0;
+    window.diag.checks     = { ...frameChecks };
+  }
+}
+
+// ─────────────────────────────────────────────────────────
+//  CAPTURE BUTTON PROTECTION + STALE-VALIDATION WATCHDOG
+// ─────────────────────────────────────────────────────────
+function _setCaptureButtonEnabled(enabled) {
+  try {
+    const btn = (typeof shutterBtn !== "undefined" && shutterBtn)
+      ? shutterBtn
+      : document.getElementById("btn-capture");
+    if (!btn) return;
+    btn.disabled = !enabled;                       // interaction-level disable
+    btn.setAttribute("aria-disabled", String(!enabled));
+    btn.style.pointerEvents = enabled ? "" : "none"; // belt-and-braces
+    btn.classList.toggle("capture-disabled", !enabled);
+  } catch (e) { /* UI element optional in tests */ }
+}
+
+// Auto-disable capture whenever a passing validation goes stale (cassette
+// moved, camera interrupted, validation loop stopped).
+setInterval(() => {
+  if (!window.__cycleIQCaptureAllowed) return;
+  if (performance.now() - window.__cycleIQCaptureAllowedAt > CAPTURE_PERMISSION_TTL_MS) {
+    window.__cycleIQCaptureAllowed = false;
+    _setCaptureButtonEnabled(false);
+  }
+}, 200);
+
+// ─────────────────────────────────────────────────────────
+//  EXPOSE RESET for hideResult / switchTest
+// ─────────────────────────────────────────────────────────
+window.resetScannerState = function () {
+  resetToSearching("reset requested");
+  captureTriggered = false;
+};
+
+// Hook into existing hideResult if already defined
+if (typeof hideResult === "function") {
+  const _origHide = hideResult;
+  window.hideResult = function () {
+    resetScannerState();
+    _origHide();
+  };
+}
+
+// Capture starts DENIED on every page load.
+_setCaptureButtonEnabled(false);

@@ -51,6 +51,20 @@ let scanRAF          = null;
 let scanLastTime     = 0;
 const SCAN_DURATION_MS = 1800;
 
+// ── STRICT CAPTURE PERMISSION ──────────────────────────────
+// Capture is disabled by default. scanner-state.js only sets
+// __cycleIQCaptureAllowed after EVERY mandatory validation condition has
+// passed for the required stable-frame window. The permission carries a
+// freshness timestamp; anything older than the TTL is treated as invalid
+// (cassette moved, camera hiccup, validation loop stalled).
+const CAPTURE_PERMISSION_TTL_MS = 600;
+
+function capturePermissionFresh() {
+  if (!window.__cycleIQCaptureAllowed) return false;
+  const age = performance.now() - (window.__cycleIQCaptureAllowedAt || 0);
+  return age <= CAPTURE_PERMISSION_TTL_MS;
+}
+
 // Diagnostic state
 let diag = {
   camW: 0, camH: 0,
@@ -64,6 +78,9 @@ let diag = {
   apiStatus: "—",
   evalStatus: "—",
   lastError: "",
+  scanState: "SEARCHING",
+  stablePct: 0,
+  checks: {},
 };
 
 // ═══════════════════════════════════════════════════════
@@ -129,21 +146,32 @@ document.querySelector(".logo-wrap")?.addEventListener("click", () => {
 
 function updateDiagPanel() {
   if (diagPanel.style.display === "none") return;
+  const checks = diag.checks || {};
+  const state  = diag.scanState || scannerState || "—";
   diagPanel.innerHTML = `
-<b>── CYCLE IQ DIAG v4.1 ──</b>
+<b>── CYCLE IQ DIAG v5.0 ──</b>
 <b>Camera</b>
   Native:  ${diag.camW} × ${diag.camH}
   Display: ${diag.dispW} × ${diag.dispH}
   State:   ${video.readyState} (need ≥2)
   Stream:  ${stream ? "✓ active" : "✗ none"}
 
-<b>Frame</b>
-  Brightness: ${diag.brightness.toFixed(1)} /255
-  Blur:       ${diag.blurScore.toFixed(1)} (need >10)
-  Hits:       ${diag.hits}/${HOLD_FRAMES}
-  Aligned:    ${diag.aligned ? "✓ YES" : "✗ NO"}
+<b>Scanner State</b>: ${state}
+  Stable: ${diag.stablePct || 0}%
 
-<b>Validation Gate</b>
+<b>Checks</b>
+  Brightness:  ${checks.brightness   ? "✓" : "✗"}
+  Blur:        ${checks.blur          ? "✓" : "✗"}
+  Cassette:    ${checks.cassettePresent ? "✓" : "✗"}
+  Edges:       ${checks.edgesVisible  ? "✓" : "✗"}
+  Corners:     ${checks.cornersInROI  ? "✓" : "✗"}
+  Orientation: ${checks.orientationOK ? "✓" : "✗"}
+  LH confirmed:${checks.lhConfirmed   ? "✓" : (checks.lhConfirmed === false ? "✗" : "?")}
+  C visible:   ${checks.cVisible      ? "✓" : "✗"}
+  R visible:   ${checks.rVisible      ? "✓" : "✗"}
+  T visible:   ${checks.tVisible      ? "✓" : "✗"}
+
+<b>Capture Pipeline</b>
   Status: ${diag.apiStatus}
   Result: ${diag.evalStatus}
   Blob:   ${diag.blobSize > 0 ? (diag.blobSize/1024).toFixed(1)+"KB" : "—"}
@@ -256,6 +284,7 @@ function cssRegionToCam(map, px, py, pw, ph) {
 
 async function startCamera() {
   notify("Starting camera…", 2);
+  if (typeof updateScannerStatus === "function") updateScannerStatus("CAMERA_INITIALIZING");
 
   // Pre-warm: ping backend health AND pre-load validator templates in parallel.
   // Both are fire-and-forget — capture will not wait for them.
@@ -291,26 +320,33 @@ async function startCamera() {
         const m = getCoverMap();
         if (m) console.log(`[Camera] Cover: scale=${m.scale.toFixed(3)} offsetX=${m.offsetX.toFixed(1)} offsetY=${m.offsetY.toFixed(1)}`);
         notify("Camera ready", 1.5);
+        if (typeof updateScannerStatus === "function") updateScannerStatus("NO_CASSETTE");
         tick();
       }).catch(err => {
         console.error("[Camera] play() failed:", err);
         notify("Camera play failed — try refreshing", 4);
+        if (typeof updateScannerStatus === "function") updateScannerStatus("CAMERA_UNAVAILABLE");
       });
     };
     video.onerror = (e) => {
       console.error("[Camera] video error:", e);
       notify("Camera error — please refresh", 4);
+      if (typeof updateScannerStatus === "function") updateScannerStatus("CAMERA_UNAVAILABLE");
     };
   } catch (e) {
     console.error("[Camera] getUserMedia error:", e.name, e.message);
     if (e.name === "NotAllowedError" || e.name === "PermissionDeniedError") {
       notify("Camera permission denied — tap the camera icon in your browser bar", 6);
+      if (typeof updateScannerStatus === "function") updateScannerStatus("CAMERA_PERMISSION_DENIED");
     } else if (e.name === "NotFoundError" || e.name === "DevicesNotFoundError") {
       notify("No camera found on this device — use Gallery instead", 5);
+      if (typeof updateScannerStatus === "function") updateScannerStatus("CAMERA_UNAVAILABLE");
     } else if (e.name === "NotReadableError") {
       notify("Camera is in use by another app — close it and try again", 5);
+      if (typeof updateScannerStatus === "function") updateScannerStatus("CAMERA_UNAVAILABLE");
     } else {
       notify("Camera unavailable — use Gallery to load a photo", 4);
+      if (typeof updateScannerStatus === "function") updateScannerStatus("CAMERA_UNAVAILABLE");
     }
   }
 }
@@ -534,6 +570,13 @@ function scanStep(now) {
 async function capture() {
   if (resultShowing || analysing) return;
 
+  // STRICT GATE — camera captures require a fresh all-conditions-pass frame.
+  // Gallery submissions are handled separately and run their own validation.
+  if (photoBlob === null && !capturePermissionFresh()) {
+    notify("⚠ " + lastRejectReason, 4);
+    return;
+  }
+
   // Gallery path
   if (photoBlob !== null) {
     await analyseGalleryPhoto();
@@ -579,8 +622,134 @@ async function capture() {
 // Sending at >800px wide only wastes bandwidth; lines are still readable at 800px.
 const MAX_UPLOAD_PX = 800;
 
+// ── ANALYSIS PROGRESS, CANCEL / RETRY / RETAKE SUPPORT ──────────────────────
+// Elapsed-time thresholds are provisional UX values, not processing claims.
+const ANALYSIS_WAIT_THRESHOLDS_MS = { first: 5000, second: 15000, third: 30000 };
+let activeAnalysisController = null;
+let analysisProgressTimer    = null;
+let analysisStageReached      = 0;
+let analysisStartedAt         = 0;
+
+function ensureAnalysisChrome() {
+  if (!document.getElementById("analysis-elapsed")) {
+    const elapsed = document.createElement("div");
+    elapsed.id = "analysis-elapsed";
+    elapsed.className = "analysis-elapsed";
+    elapsed.setAttribute("aria-live", "off");
+    analysingOverlay.appendChild(elapsed);
+  }
+  if (!document.getElementById("btn-analysis-cancel")) {
+    const cancel = document.createElement("button");
+    cancel.id = "btn-analysis-cancel";
+    cancel.className = "analysis-cancel-btn";
+    cancel.textContent = "Cancel";
+    cancel.addEventListener("click", () => cancelAnalysis());
+    analysingOverlay.appendChild(cancel);
+  }
+}
+
+function startAnalysisProgress(scanId) {
+  analysisStageReached = 0;
+  analysisStartedAt = Date.now();
+  ensureAnalysisChrome();
+  const elapsedEl = document.getElementById("analysis-elapsed");
+  if (analysisProgressTimer) clearInterval(analysisProgressTimer);
+  analysisProgressTimer = setInterval(() => {
+    if (!analysing) { stopAnalysisProgress(); return; }
+    const secs = Math.floor((Date.now() - analysisStartedAt) / 1000);
+    if (elapsedEl) elapsedEl.textContent = `${secs}s`;
+    if (analysisStageReached < 1 && secs * 1000 >= ANALYSIS_WAIT_THRESHOLDS_MS.first) {
+      analysisStageReached = 1;
+      if (typeof updateScannerStatus === "function") updateScannerStatus("ANALYSIS_WAIT_5S", { scanId });
+    } else if (analysisStageReached < 2 && secs * 1000 >= ANALYSIS_WAIT_THRESHOLDS_MS.second) {
+      analysisStageReached = 2;
+      if (typeof updateScannerStatus === "function") updateScannerStatus("ANALYSIS_WAIT_15S", { scanId });
+    } else if (analysisStageReached < 3 && secs * 1000 >= ANALYSIS_WAIT_THRESHOLDS_MS.third) {
+      analysisStageReached = 3;
+      if (typeof updateScannerStatus === "function") updateScannerStatus("ANALYSIS_WAIT_30S", { scanId });
+    }
+  }, 1000);
+}
+
+function stopAnalysisProgress() {
+  if (analysisProgressTimer) { clearInterval(analysisProgressTimer); analysisProgressTimer = null; }
+  const elapsedEl = document.getElementById("analysis-elapsed");
+  if (elapsedEl) elapsedEl.textContent = "";
+}
+
+function cancelAnalysis() {
+  if (!analysing) return;
+  if (activeAnalysisController) { try { activeAnalysisController.abort(); } catch (e) {} }
+  stopAnalysisProgress();
+  analysing        = false;
+  diag.capturing   = false;
+  diag.apiStatus   = "cancelled";
+  analysingOverlay.classList.remove("show");
+  setShutterLoading(false);
+  window.__cycleIQActiveScanId = null;
+  if (typeof updateScannerStatus === "function") updateScannerStatus("ANALYSIS_CANCELLED");
+  notify("Analysis cancelled", 3);
+}
+
+async function retryAnalysis() {
+  const blob = window.__cycleIQLastValidatedBlob;
+  if (!blob) {
+    notify("No captured image to retry — please retake the photo", 4);
+    return;
+  }
+  if (analysing) return;                    // duplicate request prevention
+  const scanId = Math.random().toString(36).slice(2, 8).toUpperCase();
+  window.__cycleIQActiveScanId = scanId;
+  analysing = true;
+  analysingOverlay.classList.add("show");
+  setShutterLoading(true);
+  if (typeof updateScannerStatus === "function") updateScannerStatus("UPLOADING", { scanId });
+  startAnalysisProgress(scanId);
+  try {
+    const result = await sendToBackend(blob, currentTest, scanId);
+    if (result && result.__stale) return;    // late response from a cancelled scan
+    saveResult(currentTest, result);
+    showResult(result);
+    if (typeof updateScannerStatus === "function") updateScannerStatus("RESULT_READY", { scanId });
+  } catch (e) {
+    handleApiError(e);
+  } finally {
+    analysing = false;
+    analysingOverlay.classList.remove("show");
+    setShutterLoading(false);
+    stopAnalysisProgress();
+  }
+}
+
+function retakeCapture() {
+  hideResult();
+  clearGalleryPreview();
+  window.__cycleIQLastValidatedBlob = null;
+  window.__cycleIQActiveScanId = null;
+  if (typeof resetScannerState === "function") resetScannerState();
+  if (typeof updateScannerStatus === "function") updateScannerStatus("NO_CASSETTE");
+}
+
+// Suggested-action bridge used by the event manager's contextual buttons.
+window.__cycleiqActions = {
+  retry:        retryAnalysis,
+  retake:       retakeCapture,
+  cancel:       cancelAnalysis,
+  help:         showHelp,
+  retryCamera:  startCamera,
+  toggleFlash:  toggleFlash,
+  viewResult:   () => {},
+};
+
 async function executeCaptureAndAnalyse() {
   if (analysing) return;
+
+  // STRICT GATE — even programmatic invocations must pass the permission
+  // freshness check; CSS/button state alone is never trusted.
+  if (photoBlob === null && !capturePermissionFresh()) {
+    notify("⚠ " + lastRejectReason, 4);
+    return;
+  }
 
   if (!stream || video.readyState < 2 || !video.videoWidth || !video.videoHeight) {
     notify("Camera lost — please restart", 3);
@@ -589,6 +758,10 @@ async function executeCaptureAndAnalyse() {
 
   // Unique scan ID for log correlation with backend
   const scanId = Math.random().toString(36).slice(2, 8).toUpperCase();
+  window.__cycleIQActiveScanId = scanId;
+
+  if (typeof updateScannerStatus === "function") updateScannerStatus("CAPTURING", { scanId });
+  startAnalysisProgress(scanId);
 
   analysing       = true;
   diag.capturing  = true;
@@ -615,6 +788,7 @@ async function executeCaptureAndAnalyse() {
 
     const t1 = performance.now();
     console.log(`[${scanId}] CAPTURE  frame=${W}x${H}  t=${Math.round(t1-t0)}ms`);
+    if (typeof updateScannerStatus === "function") updateScannerStatus("IMAGE_CAPTURED", { scanId });
 
     // ── STEP 2: Verify frame is not empty ──────────────
     const sampleData = captureCanvas.getContext("2d").getImageData(
@@ -623,8 +797,23 @@ async function executeCaptureAndAnalyse() {
     ).data;
     const frameBrightness = avgLum(sampleData, 8);
 
+    // STRICT GATE — captured frame must match the validated preview frame.
+    // A large luminance delta means the scene changed between validation and
+    // capture (movement, lighting change, cassette removed).
+    const lastValidLum = window.__cycleIQLastValidLum;
+    if (typeof lastValidLum === "number"
+        && Math.abs(frameBrightness - lastValidLum) > 40) {
+      analysingOverlay.classList.remove("show");
+      stopAnalysisProgress();
+      notify("Cassette moved — validation no longer valid. Hold still and try again.", 4);
+      if (typeof updateScannerStatus === "function") updateScannerStatus("CAPTURE_VALIDATION_FAILED", { scanId });
+      return;
+    }
+
     if (frameBrightness < 5) {
       analysingOverlay.classList.remove("show");
+      stopAnalysisProgress();
+      if (typeof updateScannerStatus === "function") updateScannerStatus("CAPTURE_FAILED", { scanId });
       notify("Captured frame is black — please try again", 3);
       return;
     }
@@ -632,6 +821,7 @@ async function executeCaptureAndAnalyse() {
     // ── STEP 3: Validation gate ────────────────────────
     analysingLabel.textContent = "Validating image…";
     diag.apiStatus = "validating…";
+    if (typeof updateScannerStatus === "function") updateScannerStatus("CAPTURE_VALIDATING", { scanId });
 
     const validation = await validateCapturedImage(captureCanvas, currentTest);
     const t3 = performance.now();
@@ -640,9 +830,14 @@ async function executeCaptureAndAnalyse() {
 
     if (!validation.accepted) {
       analysingOverlay.classList.remove("show");
+      stopAnalysisProgress();
+      window.__cycleIQActiveScanId = null;
       notify(validation.rejectionReason, 5);
       hits = 0;
       setAligned(false, validation.rejectionReason);
+      if (typeof updateScannerStatus === "function")
+        updateScannerStatus("CAPTURE_VALIDATION_FAILED",
+          { scanId, message: `${validation.rejectionReason}` });
       return;
     }
 
@@ -651,6 +846,7 @@ async function executeCaptureAndAnalyse() {
     // The backend resizes to 100×400 immediately — sending 1280px wastes bandwidth.
     analysingLabel.textContent = "Image captured ✓  Preparing analysis…";
     diag.apiStatus = "encoding…";
+    if (typeof updateScannerStatus === "function") updateScannerStatus("IMAGE_PREPROCESSING", { scanId });
 
     const uploadCanvas = (() => {
       const scale = Math.min(1.0, MAX_UPLOAD_PX / Math.max(W, H));
@@ -671,16 +867,22 @@ async function executeCaptureAndAnalyse() {
     });
 
     diag.blobSize = blob.size;
+    window.__cycleIQLastValidatedBlob = blob;   // enables Retry without recapture
     const t4 = performance.now();
     console.log(`[${scanId}] ENCODE  ${uploadCanvas.width}x${uploadCanvas.height}  ${(blob.size/1024).toFixed(0)}KB  t=${Math.round(t4-t3)}ms`);
 
     // ── STEP 5: Send to backend ─────────────────────────
     analysingLabel.textContent = `Analysing ${currentTest} test…`;
     diag.apiStatus = "sending…";
+    if (typeof updateScannerStatus === "function") updateScannerStatus("UPLOADING", { scanId });
 
     await new Promise(r => setTimeout(r, 40));   // let UI repaint
 
-    const result = await sendToBackend(blob, currentTest);
+    // Single backend response: show the honest general "Analysing" stage only.
+    if (typeof updateScannerStatus === "function") updateScannerStatus("BACKEND_PROCESSING", { scanId });
+
+    const result = await sendToBackend(blob, currentTest, scanId);
+    if (result && result.__stale) return;   // late response from a cancelled/newer scan
     const t5 = performance.now();
     console.log(`[${scanId}] BACKEND  result=${result.test_result}  level=${result.hormone_level}  t=${Math.round(t5-t4)}ms  total=${Math.round(t5-t0)}ms`);
 
@@ -705,6 +907,8 @@ async function executeCaptureAndAnalyse() {
     diag.capturing  = false;
     analysingOverlay.classList.remove("show");
     setShutterLoading(false);
+    stopAnalysisProgress();
+    window.__cycleIQActiveScanId = null;
   }
 }
 
@@ -740,6 +944,9 @@ async function analyseGalleryPhoto() {
 
       if (!validation.accepted) {
         notify(validation.rejectionReason, 5);
+        if (typeof updateScannerStatus === "function")
+          updateScannerStatus("CAPTURE_VALIDATION_FAILED",
+            { message: validation.rejectionReason });
         return;
       }
     }
@@ -768,7 +975,7 @@ async function analyseGalleryPhoto() {
 //  BACKEND
 // ═══════════════════════════════════════════════════════
 
-async function sendToBackend(blob, hormoneType) {
+async function sendToBackend(blob, hormoneType, scanId) {
   console.log(`[API] POST ${API_BASE}/analyze  type=${hormoneType}  size=${blob.size}B`);
 
   const form = new FormData();
@@ -778,6 +985,7 @@ async function sendToBackend(blob, hormoneType) {
   // ── Timeout wrapper — Render free tier cold-starts take up to 50s ──
   const TIMEOUT_MS = 60000; // 60 seconds
   const controller = new AbortController();
+  activeAnalysisController = controller;
   const timeoutId  = setTimeout(() => controller.abort(), TIMEOUT_MS);
 
   let res;
@@ -808,29 +1016,52 @@ async function sendToBackend(blob, hormoneType) {
 
   const data = await res.json();
   console.log("[API] Data:", JSON.stringify(data).substring(0, 200));
+
+  // Stale-response guard: a response that arrives after cancellation or a
+  // newer scan must never render a result.
+  if (scanId && window.__cycleIQActiveScanId && window.__cycleIQActiveScanId !== scanId) {
+    console.warn(`[API] Ignoring stale response for scan ${scanId}`);
+    return { __stale: true };
+  }
   return data;
 }
 
 function handleApiError(e) {
-  // Always hide overlay first so toast is visible
+  // Always hide overlay and stop progress first so guidance is visible.
   analysingOverlay.classList.remove("show");
+  stopAnalysisProgress();
+  window.__cycleIQActiveScanId = null;
 
-  if (e.message === "TIMEOUT") {
-    notify("Server is taking too long — it may be waking up. Please wait 30 s and try again.", 7);
-  } else if (e.message === "NETWORK_ERROR") {
-    notify("Cannot reach evaluation server — check your connection and try again.", 5);
-  } else if (e.message === "HTTP_503") {
-    notify("Server is starting up — please wait 30 seconds and tap Capture again.", 6);
-  } else if (e.message && e.message.startsWith("HTTP_5")) {
-    notify(`Server error — please try again (${e.message})`, 5);
-  } else if (e.message && e.message.startsWith("HTTP_4")) {
-    notify(`Request error — please retake the image (${e.message})`, 5);
-  } else if (e.message && e.message.includes("toBlob")) {
+  const emit = (code) => { if (typeof updateScannerStatus === "function") updateScannerStatus(code); };
+  const msg  = (e && e.message) || "";
+
+  if (msg === "TIMEOUT") {
+    emit("API_TIMEOUT");
+    notify("Analysis timed out — check your connection and try again. Retry uses your captured image.", 7);
+  } else if (msg === "NETWORK_ERROR") {
+    emit("NETWORK_OFFLINE");
+    notify("No internet connection — reconnect and retry your analysis.", 6);
+  } else if (msg === "HTTP_503") {
+    emit("BACKEND_UNAVAILABLE");
+    notify("Service temporarily unavailable — please try again shortly.", 6);
+  } else if (msg.startsWith("HTTP_5")) {
+    emit("BACKEND_UNAVAILABLE");
+    notify(`Service error — please try again (${msg})`, 5);
+  } else if (msg === "HTTP_413") {
+    emit("CAPTURE_FAILED");
+    notify("Captured image was too large — please retake closer to the strip.", 5);
+  } else if (msg.startsWith("HTTP_4")) {
+    emit("INVALID_API_RESPONSE");
+    notify(`Request error — retry the analysis (${msg})`, 5);
+  } else if (msg.includes("toBlob")) {
+    emit("CAPTURE_FAILED");
     notify("Image capture failed — please try again.", 4);
-  } else if (e.message && (e.message.includes("small") || e.message.includes("null"))) {
+  } else if (msg.includes("small") || msg.includes("null")) {
+    emit("CAPTURE_FAILED");
     notify("Captured image was empty — please try again.", 4);
   } else {
-    notify("Analysis failed — please try again.", 4);
+    emit("INVALID_API_RESPONSE");
+    notify("Analysis failed — retry to resubmit your captured image.", 4);
   }
 }
 
@@ -850,6 +1081,17 @@ function showResult(result) {
     const q = result.image_quality_flag || "UNKNOWN";
     qualityEl.textContent = `Image quality: ${q}`;
     qualityEl.style.color = q === "GOOD" ? "#69f596" : "#ffc446";
+  }
+
+  // Event-driven result guidance: invalid analyses map to their true cause and
+  // never render as a successful hormone reading.
+  const evMap = window.CYCLEIQ_BACKEND_ERROR_TO_EVENT || {};
+  if (result.test_result !== "VALID") {
+    if (typeof updateScannerStatus === "function")
+      updateScannerStatus(evMap[result.error_type] || "INVALID_API_RESPONSE");
+  } else {
+    if (typeof updateScannerStatus === "function")
+      updateScannerStatus("RESULT_READY");
   }
 
   if (result.test_result !== "VALID") {
@@ -1041,6 +1283,7 @@ function switchTest() {
   hideResult();
   clearGalleryPreview();
   updateTestUI();
+  if (typeof resetScannerState === "function") resetScannerState();
   console.log(`[Test] Switched to ${currentTest}`);
 }
 

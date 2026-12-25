@@ -507,3 +507,73 @@ html, body {
 .result-btn:active { transform: scale(0.95); }
 .result-btn-retake { background: var(--purple); color: white; }
 .result-btn-back   { background: rgba(255,255,255,0.15); color: white; border: 1px solid rgba(255,255,255,0.3); }
+
+/* ═══════════════════════════════════════════════════════
+   EVENT-DRIVEN STATUS SYSTEM v1.0
+   Colour + text + icon are always applied together.
+═══════════════════════════════════════════════════════ */
+.guide-outline.ev-grey   { border-color: #8a8a8a !important; box-shadow: 0 0 0 2px rgba(138,138,138,0.25); }
+.guide-outline.ev-orange { border-color: #ffc446 !important; box-shadow: 0 0 12px rgba(255,196,70,0.35); }
+.guide-outline.ev-red    { border-color: #e0533d !important; box-shadow: 0 0 12px rgba(224,83,61,0.40); }
+.guide-outline.ev-green  { border-color: #3ecf6e !important; box-shadow: 0 0 14px rgba(62,207,110,0.45); }
+.guide-outline.ev-purple { border-color: #7c5cff !important; box-shadow: 0 0 12px rgba(124,92,255,0.40); }
+
+.status-bar.st-grey   { border-color: rgba(138,138,138,0.6); }
+.status-bar.st-orange { border-color: rgba(255,196,70,0.7); }
+.status-bar.st-red    { border-color: rgba(224,83,61,0.8); }
+.status-bar.st-green  { border-color: rgba(62,207,110,0.8); }
+.status-bar.st-purple { border-color: rgba(124,92,255,0.8); }
+
+#icon-warn { line-height: 1; }
+
+.status-action-btn {
+  margin: 6px 0 0 0;
+  padding: 6px 14px;
+  border: none;
+  border-radius: 999px;
+  background: #7c5cff;
+  color: #fff;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.status-action-btn:active { transform: scale(0.97); }
+
+.shutter-btn.capture-disabled,
+#btn-capture.capture-disabled {
+  opacity: 0.45;
+  filter: grayscale(0.4);
+  cursor: not-allowed;
+}
+
+.analysing-overlay .spinner { border-top-color: #7c5cff; border-left-color: #7c5cff; }
+.analysis-elapsed {
+  margin-top: 6px;
+  font-size: 0.75rem;
+  color: rgba(255,255,255,0.75);
+  font-variant-numeric: tabular-nums;
+}
+.analysis-cancel-btn {
+  margin-top: 10px;
+  padding: 6px 18px;
+  border: 1px solid rgba(255,255,255,0.5);
+  border-radius: 999px;
+  background: transparent;
+  color: #fff;
+  font-size: 0.78rem;
+  cursor: pointer;
+}
+.analysis-cancel-btn:active { background: rgba(255,255,255,0.12); }
+
+.help-note {
+  margin-top: 10px;
+  font-size: 0.78rem;
+  color: rgba(74,62,168,0.85);
+  line-height: 1.45;
+}
+
+@media (max-width: 380px) {
+  .status-title { font-size: 0.95rem; }
+  .status-sub   { font-size: 0.75rem; }
+  .status-action-btn { font-size: 0.72rem; padding: 5px 12px; }
+}

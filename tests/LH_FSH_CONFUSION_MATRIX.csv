@@ -1,0 +1,26 @@
+LH/FSH Classification Confusion Matrix
+Generated from: Automated synthetic tests + available real strip images
+Physical camera tests: NOT EXECUTED
+
+Predicted→,LH,FSH,UNKNOWN,NOTES
+Actual LH,"TBD (PHY-01..25)","TBD (PHY-28..29)","TBD","Requires physical testing"
+Actual FSH,"TBD (PHY-29)","TBD (PHY-26..35)","TBD","Requires physical testing"
+Actual UNKNOWN,"N/A","N/A","TBD","Ambiguous/unreadable labels"
+
+Automated test results (backend safety):
+Test,Expected,Actual,Pass/Fail
+H03 LH image to FSH endpoint,No crash,Valid dict,PASS (backend accepts any type)
+H04 FSH image to LH endpoint,No crash,Valid dict,PASS (backend accepts any type)
+H05 White image to LH,INVALID,INVALID,PASS
+H06 White image to FSH,INVALID,INVALID,PASS
+H09 Black image no hormone,hormone_level=None,None,PASS
+
+Frontend NCC identification (requires real images to validate):
+Method,Input,Expected,Status
+NCC v3.0 LH cassette,LH Test label visible,detected=LH,PHYSICAL TEST NEEDED
+NCC v3.0 FSH cassette,FSH Test label visible,detected=FSH,PHYSICAL TEST NEEDED
+NCC v3.0 wrong type,FSH in LH scanner,REJECT if margin>=0.06,PHYSICAL TEST NEEDED
+
+NOTE: Backend does NOT perform LH/FSH label identification.
+Wrong-type protection is a frontend validator responsibility.
+Backend validates C/R/T lines using whichever hormone_type is passed.
