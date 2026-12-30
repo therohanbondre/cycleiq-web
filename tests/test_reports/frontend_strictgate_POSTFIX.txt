@@ -1,0 +1,49 @@
+Γ£à [SGF-01] AND gate allows capture when every mandatory condition passes
+Γ£à [SGF-02] AND gate denies capture when cassetteDetected fails alone
+Γ£à [SGF-03] AND gate denies capture when fullyInsideROI fails alone
+Γ£à [SGF-04] AND gate denies capture when correctOrientation fails alone
+Γ£à [SGF-05] AND gate denies capture when labelsLeftCRT fails alone
+Γ£à [SGF-06] AND gate denies capture when readingWindowVisible fails alone
+Γ£à [SGF-07] AND gate denies capture when notBlurry fails alone
+Γ£à [SGF-08] AND gate denies capture when brightnessOK fails alone
+Γ£à [SGF-09] AND gate denies capture when noGlareShadow fails alone
+Γ£à [SGF-10] AND gate denies capture when assaySignalsValid fails alone
+Γ£à [SGF-11] AND gate denies capture when typeMatchesScanner fails alone
+Γ£à [SGF-12] AND gate denies capture when frameStable fails alone
+Γ£à [SGF-11] No weighted-average scoring in scanner-state gate
+Γ£à [SGF-12] Capture permission defaults to DENIED
+Γ£à [SGF-13] Capture button starts disabled
+Γ£à [SGF-14] capture() guarded by fresh-permission check
+Γ£à [SGF-15] Programmatic executeCaptureAndAnalyse() also guarded
+Γ£à [SGF-16] Stale-permission TTL defined
+Γ£à [SGF-17] Watchdog auto-disables stale permission
+Γ£à [SGF-18] Fresh permission (100ms) accepted
+Γ£à [SGF-19] Stale permission (900ms) rejected
+Γ£à [SGF-20] Denied permission rejected at any age
+Γ£à [SGF-21] Stability window = 750 ms (within 500ΓÇô1000 ms)
+Γ£à [SGF-22] Stability requires 10 consecutive valid frames
+Γ£à [SGF-23] Cassette movement resets stability
+Γ£à [SGF-24] Exact message present: "Place the complete test strip inside the rectangΓÇª"
+Γ£à [SGF-25] Exact message present: "Incorrect strip orientation. Rotate the strip inΓÇª"
+Γ£à [SGF-26] Exact message present: "Keep C, R and T on the left side and LH Test on ΓÇª"
+Γ£à [SGF-27] Exact message present: "Remove glare or shadow from the test strip.ΓÇª"
+Γ£à [SGF-28] Exact message present: "Insufficient lighting. Move to a brighter area.ΓÇª"
+Γ£à [SGF-29] Exact message present: "Too much brightness. Reduce the light or disableΓÇª"
+Γ£à [SGF-30] Exact message present: "Image is blurry. Hold the camera steady and focuΓÇª"
+Γ£à [SGF-31] Exact message present: "FSH test strip detected. You are using the LH scΓÇª"
+Γ£à [SGF-32] Exact message present: "LH test strip detected. You are using the FSH scΓÇª"
+Γ£à [SGF-33] Exact message present: "Unknown test strip. Please use a CycleIQ LH or FΓÇª"
+Γ£à [SGF-34] Exact message present: "Perfect Alignment! Ready to capture.ΓÇª"
+Γ£à [SGF-35] UNKNOWN or low-confidence cassette rejected
+Γ£à [SGF-36] Missing reference templates rejects instead of guessing
+Γ£à [SGF-37] Old conservative pass-to-backend path removed
+Γ£à [SGF-38] No type inference from filename/cache/previous scan
+Γ£à [SGF-39] C/R/T + right-label checks read canvas pixels only
+Γ£à [SGF-40] Auto-capture fires at most once per validated sweep
+Γ£à [SGF-41] Concurrent duplicate analysis blocked by analysing flag
+Γ£à [SGF-42] Captured frame must match validated preview (luminance delta guard)
+Γ£à [SGF-43] validator.js NCC identification with confidence gating
+
+ΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉΓòÉ
+STRICT GATE UNIT TESTS: 45 passed, 0 failed, 45 total
+Results written to tests/test_reports/strict_gate_unit_results.csv

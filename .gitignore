@@ -1,0 +1,55 @@
+# ── Node / npm ────────────────────────────────────────────
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+package-lock.json
+.npm
+
+# ── Environment & secrets ─────────────────────────────────
+.env
+.env.local
+.env.*.local
+*.secret
+*.key
+*.pem
+credentials.json
+secrets.json
+
+# ── Build output ──────────────────────────────────────────
+dist/
+build/
+.cache/
+.parcel-cache/
+
+# ── OS artefacts ──────────────────────────────────────────
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ── IDE / editor ──────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# ── Patient / private data ───────────────────────────────
+patient_data/
+private_images/
+*.dicom
+*.hl7
+
+# ── Generated test artefacts (keep committed test reports) ─
+NODE_EVENT_RUNTIME.txt
+NODE_EVENT_RUNTIME_ERR.txt
+NODE_SG_RUNTIME.txt
+NODE_SG_RUNTIME_ERR.txt
+NODE_VALIDATOR_RUNTIME.txt
+NODE_VALIDATOR_RUNTIME_ERR.txt
+fc_*.txt
+run_*.txt
+
+# ── Logs ─────────────────────────────────────────────────
+*.log
+logs/

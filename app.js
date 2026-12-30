@@ -932,23 +932,43 @@ async function analyseGalleryPhoto() {
       galleryCanvas.width  = img.naturalWidth;
       galleryCanvas.height = img.naturalHeight;
       galleryCanvas.getContext("2d").drawImage(img, 0, 0);
+    } else if (img && !img.complete) {
+      // BUG-015 FIX: Image not yet loaded — wait for it before continuing.
+      await new Promise((resolve, reject) => {
+        const tid = setTimeout(() => reject(new Error("Gallery image load timeout")), 8000);
+        img.onload = () => { clearTimeout(tid); resolve(); };
+        img.onerror = () => { clearTimeout(tid); reject(new Error("Gallery image failed to load")); };
+      });
+      if (img.naturalWidth > 0) {
+        galleryCanvas = document.createElement("canvas");
+        galleryCanvas.width  = img.naturalWidth;
+        galleryCanvas.height = img.naturalHeight;
+        galleryCanvas.getContext("2d").drawImage(img, 0, 0);
+      }
+    }
+
+    // BUG-015 FIX: Require a valid canvas before proceeding. Without one the
+    // image cannot be validated and must NOT be sent to the backend.
+    if (!galleryCanvas) {
+      notify("Gallery image could not be read. Please try another photo.", 5);
+      if (typeof updateScannerStatus === "function")
+        updateScannerStatus("CAPTURE_FAILED");
+      return;
     }
 
     // Run validation gate on gallery image
-    if (galleryCanvas) {
-      analysingLabel.textContent = "Validating image…";
-      const validation = await validateCapturedImage(galleryCanvas, currentTest);
+    analysingLabel.textContent = "Validating image…";
+    const validation = await validateCapturedImage(galleryCanvas, currentTest);
 
-      console.log(`[Gallery] Validation: accepted=${validation.accepted} code=${validation.rejectionCode}`);
-      diag.apiStatus = validation.accepted ? "validation ✓" : `rejected: ${validation.rejectionCode}`;
+    console.log(`[Gallery] Validation: accepted=${validation.accepted} code=${validation.rejectionCode}`);
+    diag.apiStatus = validation.accepted ? "validation ✓" : `rejected: ${validation.rejectionCode}`;
 
-      if (!validation.accepted) {
-        notify(validation.rejectionReason, 5);
-        if (typeof updateScannerStatus === "function")
-          updateScannerStatus("CAPTURE_VALIDATION_FAILED",
-            { message: validation.rejectionReason });
-        return;
-      }
+    if (!validation.accepted) {
+      notify(validation.rejectionReason, 5);
+      if (typeof updateScannerStatus === "function")
+        updateScannerStatus("CAPTURE_VALIDATION_FAILED",
+          { message: validation.rejectionReason });
+      return;
     }
 
     analysingLabel.textContent = "Analysing…";
@@ -1084,11 +1104,15 @@ function showResult(result) {
   }
 
   // Event-driven result guidance: invalid analyses map to their true cause and
-  // never render as a successful hormone reading.
+  // never render as a successful hormone reading. Wrong-type rejections map to
+  // the scanner-specific message via the centralized resolver.
   const evMap = window.CYCLEIQ_BACKEND_ERROR_TO_EVENT || {};
+  const resolveEvent = window.backendErrorToEvent
+    ? (et) => window.backendErrorToEvent(et, currentTest)
+    : (et) => evMap[et] || "INVALID_API_RESPONSE";
   if (result.test_result !== "VALID") {
     if (typeof updateScannerStatus === "function")
-      updateScannerStatus(evMap[result.error_type] || "INVALID_API_RESPONSE");
+      updateScannerStatus(resolveEvent(result.error_type));
   } else {
     if (typeof updateScannerStatus === "function")
       updateScannerStatus("RESULT_READY");
@@ -1103,6 +1127,7 @@ function showResult(result) {
       "NO_CONTROL_LINE":             "No control line found — check the strip",
       "LINES_UNREADABLE":            "Lines could not be read — retake in better light",
       "THREE_LINE_DETECTION_FAILED": "Could not detect C, R, T lines — hold strip flat",
+      "WRONG_TEST_TYPE":             "Wrong test strip for this scanner — switch scanners or use the matching strip",
       "ANALYSIS_FAILED":             "Analysis failed — please try again",
     };
     resultRange.textContent = msgs[result.error_type] || "The photo could not be analysed";
@@ -1314,7 +1339,7 @@ document.getElementById("btn-help").addEventListener("click", showHelp);
 document.getElementById("btn-help-back").addEventListener("click", hideHelp);
 document.getElementById("btn-switch").addEventListener("click", switchTest);
 
-resultCard.addEventListener("click", () => { hideResult(); clearGalleryPreview(); });
+resultCard.addEventListener("click", () => { retakeCapture(); });
 
 // Result card action buttons
 document.getElementById("btn-result-retake")?.addEventListener("click", (e) => {

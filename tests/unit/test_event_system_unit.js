@@ -142,7 +142,7 @@ const SEV_COLORS = {
   green: "#3ecf6e", purple: "#7c5cff",
 };
 Object.entries(E).forEach(([code, d], i) => {
-  check(SEV_COLORS[d.severity] === d.color || (code === "BACKEND_PROCESSING" && d.color === "#7c5fff"),
+  check(SEV_COLORS[d.severity] === d.color,
         `EV-COL-${String(i + 1).padStart(2, "0")}`, `${code} colour matches severity ${d.severity}`);
 });
 check(E.WRONG_TEST_TYPE_FSH.severity === "red", "EV-COL-KEY-01", "Wrong test type is red");

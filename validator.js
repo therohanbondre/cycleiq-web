@@ -701,15 +701,25 @@ async function validateCapturedImage(canvas, expectedTestType) {
   console.log(`[Validator] Detected type: ${typeResult.detected} (confident: ${typeResult.confident}) NCC: LH=${typeResult.nccLH?.toFixed(3)} FSH=${typeResult.nccFSH?.toFixed(3)}`);
 
   if (!typeResult.confident || typeResult.detected === "UNKNOWN") {
-    // Not confident — do NOT reject. Pass to backend which does real validation.
-    // We only hard-reject when we are VERY sure of the wrong type.
-    console.log(`[Validator] Type uncertain — passing to backend (detected=${typeResult.detected})`);
+    // Conservative: reject UNKNOWN or low-confidence at capture time.
+    // The live frame gate (scanner-state.js) already blocks UNKNOWN cassettes
+    // before the user can tap capture; this check is the second layer for
+    // gallery uploads and any path that bypasses the live gate.
+    console.log(`[Validator] Type uncertain (detected=${typeResult.detected}, confident=${typeResult.confident}) — rejecting capture`);
+    return makeResult({
+      cassetteDetected: true, brightnessStatus, allCornersVisible: true,
+      cassetteComplete: true, orientationValid: true,
+      detectedTestType:  typeResult.detected || "UNKNOWN",
+      expectedTestType,
+      rejectionCode:     "UNKNOWN_TEST_TYPE",
+      rejectionReason:   "Unknown test strip. Please use a CycleIQ LH or FSH cassette.",
+    });
   } else if (typeResult.detected !== expectedTestType) {
     // Confident wrong-type detection
     // Extra guard: only reject if margin is very clear (nccDiff > 0.06)
     const nccMargin = Math.abs((typeResult.nccLH || 0) - (typeResult.nccFSH || 0));
-    if (nccMargin >= 0.06 && typeResult.lhVotes >= 2 && typeResult.fshVotes <= 1
-        || nccMargin >= 0.06 && typeResult.fshVotes >= 2 && typeResult.lhVotes <= 1) {
+    if ((nccMargin >= 0.06 && typeResult.lhVotes >= 2 && typeResult.fshVotes <= 1)
+        || (nccMargin >= 0.06 && typeResult.fshVotes >= 2 && typeResult.lhVotes <= 1)) {
       const wrongMsg = typeResult.detected === "FSH"
         ? "FSH test detected. Please open the FSH scanner."
         : "LH test detected. Please open the LH scanner.";

@@ -1,0 +1,21 @@
+node:internal/modules/cjs/loader:2029
+  return process.dlopen(module, path.toNamespacedPath(filename));
+                 ^
+
+Error: An Application Control policy has blocked this file.
+
+\\?\C:\Users\Lenovo\Documents\PathyaHealth 2\Sample code by Claude\cycleiq-web\node_modules\canvas\build\Release\canvas.node
+    at Object..node (node:internal/modules/cjs/loader:2029:18)
+    at Module.load (node:internal/modules/cjs/loader:1594:32)
+    at Module._load (node:internal/modules/cjs/loader:1396:12)
+    at wrapModuleLoad (node:internal/modules/cjs/loader:255:19)
+    at Module.require (node:internal/modules/cjs/loader:1617:12)
+    at require (node:internal/modules/helpers:153:16)
+    at Object.<anonymous> (C:\Users\Lenovo\Documents\PathyaHealth 2\Sample code by Claude\cycleiq-web\node_modules\canvas\lib\bindings.js:3:18)
+    at Module._compile (node:internal/modules/cjs/loader:1871:14)
+    at Object..js (node:internal/modules/cjs/loader:2002:10)
+    at Module.load (node:internal/modules/cjs/loader:1594:32) {
+  code: 'ERR_DLOPEN_FAILED'
+}
+
+Node.js v24.18.0

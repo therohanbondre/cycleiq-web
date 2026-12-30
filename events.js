@@ -28,12 +28,12 @@ const EVENT_PRIORITY = [
   "INCOMPLETE_CASSETTE", "OUTSIDE_GUIDE",                  // 3
   "INVALID_ORIENTATION", "CRT_WRONG_SIDE",                 // 4
   "CASSETTE_OBSTRUCTED",                                   // 5
-  "IMAGE_TOO_BRIGHT", "IMAGE_TOO_DARK", "GLARE_DETECTED", "SHADOW_DETECTED", // 6
-  "IMAGE_BLURRY", "MOTION_BLUR", "READING_WINDOW_BLURRY",  // 7
-  "CRT_NOT_VISIBLE", "TEST_LABEL_UNREADABLE",              // 8
-  "WRONG_TEST_TYPE_FSH", "WRONG_TEST_TYPE_LH",             // 9
+  "CRT_NOT_VISIBLE", "TEST_LABEL_UNREADABLE",              // 6 — label validity first
+  "WRONG_TEST_TYPE_FSH", "WRONG_TEST_TYPE_LH",             // 7 — wrong type outranks quality
   "REQUIRED_CONTROL_FAILED", "ASSAY_SIGNALS_UNREADABLE",
-  "READING_WINDOW_NOT_VISIBLE",                            // 10
+  "READING_WINDOW_NOT_VISIBLE",                            // 8
+  "IMAGE_TOO_BRIGHT", "IMAGE_TOO_DARK", "GLARE_DETECTED", "SHADOW_DETECTED", // 9
+  "IMAGE_BLURRY", "MOTION_BLUR", "READING_WINDOW_BLURRY",  // 10
   "EXCESSIVE_TILT", "CASSETTE_TOO_CLOSE", "CASSETTE_TOO_FAR",
   "LOW_CONTRAST", "EXCESSIVE_BACKGROUND", "MULTIPLE_CASSETTES",
   "CRT_WRONG_ORDER", "CLASSIFICATION_CONFLICT", "UNKNOWN_TEST_TYPE", // minor
@@ -99,7 +99,7 @@ const EVENT_DEFS = {
   CAPTURE_VALIDATING:  { title: "Verifying captured image...",  message: "We are checking image quality and test type.", severity: "purple", icon: "🔎", color: "#7c5cff", captureAllowed: false, calculationAllowed: true, suggestedAction: null, processingState: "CAPTURE_VALIDATED" },
   IMAGE_PREPROCESSING: { title: "Preparing your image...",      message: "We are preparing the test strip image for analysis.", severity: "purple", icon: "🧾", color: "#7c5cff", captureAllowed: false, calculationAllowed: true, suggestedAction: null, processingState: "IMAGE_PREPROCESSED" },
   UPLOADING:           { title: "Uploading your test image...", message: "Please keep this screen open.", severity: "purple", icon: "⬆️", color: "#7c5cff", captureAllowed: false, calculationAllowed: true, suggestedAction: null, processingState: "SUBMITTING" },
-  BACKEND_PROCESSING:  { title: "Analysing your test strip...",  message: "Please wait while we process your LH or FSH test.", severity: "purple", icon: "🧬", color: "#7c5fff", captureAllowed: false, calculationAllowed: true, suggestedAction: null, processingState: "BACKEND_RECEIVED" },
+  BACKEND_PROCESSING:  { title: "Analysing your test strip...",  message: "Please wait while we process your LH or FSH test.", severity: "purple", icon: "🧬", color: "#7c5cff", captureAllowed: false, calculationAllowed: true, suggestedAction: null, processingState: "BACKEND_RECEIVED" },
   RESULT_READY:        { title: "Your test result is ready!",    message: "Analysis completed successfully.", severity: "green", icon: "✓", color: "#3ecf6e", captureAllowed: false, calculationAllowed: true, suggestedAction: null, processingState: "RESULT_READY" },
 
   // ── Slow-analysis waiting thresholds ──────────────────────────────────
@@ -120,14 +120,25 @@ const EVENT_DEFS = {
 };
 
 // Backend error_type -> frontend event code (keeps result screen honest).
+// Keys are quoted so the backend taxonomy contract test can verify the exact
+// set (tests/test_K_event_mapping.py) and the frontend unit suites grep them.
 const BACKEND_ERROR_TO_EVENT = {
-  IMAGE_QUALITY_FAILED:        "CAPTURE_VALIDATION_FAILED",
-  THREE_LINE_DETECTION_FAILED: "SIGNAL_MEASUREMENT_FAILED",
-  NO_CONTROL_LINE:             "REQUIRED_CONTROL_FAILED",
-  LINES_UNREADABLE:            "SIGNAL_MEASUREMENT_FAILED",
-  ANALYSIS_FAILED:             "INVALID_API_RESPONSE",
-  CALIBRATION_UNAVAILABLE:    "CALIBRATION_UNAVAILABLE",
+  "IMAGE_QUALITY_FAILED":        "CAPTURE_VALIDATION_FAILED",
+  "THREE_LINE_DETECTION_FAILED": "SIGNAL_MEASUREMENT_FAILED",
+  "NO_CONTROL_LINE":             "REQUIRED_CONTROL_FAILED",
+  "LINES_UNREADABLE":            "SIGNAL_MEASUREMENT_FAILED",
+  "ANALYSIS_FAILED":             "INVALID_API_RESPONSE",
+  "CALIBRATION_UNAVAILABLE":    "CALIBRATION_UNAVAILABLE",
 };
+
+/** Resolve a backend error_type to the correct scanner-specific event code. */
+function backendErrorToEvent(errorType, currentTest) {
+  if (errorType === "WRONG_TEST_TYPE") {
+    return currentTest === "LH" ? "WRONG_TEST_TYPE_FSH" : "WRONG_TEST_TYPE_LH";
+  }
+  return (window.CYCLEIQ_BACKEND_ERROR_TO_EVENT || {})[errorType] || "INVALID_API_RESPONSE";
+}
+
 
 // ── Manager state ──────────────────────────────────────────────────────────
 const MESSAGE_DEBOUNCE_MS = 400;      // provisional 300–500 ms window
@@ -191,17 +202,16 @@ function _applyStatus(def, details) {
   subEl.textContent   = details && details.message ? details.message : def.message;
 
   // Contextual action button inside the status panel (never over the guide).
+  // NOTE: the status title/sub elements must never be re-parented; earlier
+  // versions moved #status-title into an unattached node, which permanently
+  // removed the instruction title from the screen.
   let actionBtn = _el("status-action");
   if (def.suggestedAction) {
     if (!actionBtn) {
       actionBtn = document.createElement("button");
       actionBtn.id = "status-action";
       actionBtn.className = "status-action-btn";
-      const textNode = document.createElement("div");
-      textNode.className = "status-text";
-      textNode.setAttribute("role", "status");
-      textNode.setAttribute("aria-live", "polite");
-      textNode.appendChild(titleEl.parentNode ? titleEl : titleEl);
+      actionBtn.type = "button";
     }
     const host = _el("status-bar") || document.body;
     if (!document.getElementById("status-action")) host.appendChild(actionBtn);
@@ -262,8 +272,11 @@ function updateScannerStatus(eventCode, details) {
     return;
   }
 
-  // Live-frame events are debounced unless severity demands immediacy.
-  const immediate = ["red", "purple", "grey"].includes(def.severity);
+  // Live-frame events (grey severity) are debounced until confirmed on a
+  // consecutive frame; every actionable severity — red rejections, orange
+  // quality guidance and purple processing states — commits immediately so a
+  // real failure is never hidden by the debounce window.
+  const immediate = def.severity !== "grey";
   if (!immediate) {
     if (mgr.pendingCode !== eventCode) {
       mgr.pendingCode = eventCode;
@@ -303,6 +316,7 @@ window.eventPriority        = eventPriority;
 window.updateScannerStatus  = updateScannerStatus;
 window.__mgrSnapshot        = () => ({ ...mgr });
 window.CYCLEIQ_BACKEND_ERROR_TO_EVENT = BACKEND_ERROR_TO_EVENT;
+window.backendErrorToEvent   = backendErrorToEvent;
 // Test hook: force a debounced live-frame event to commit immediately.
 window.__commitEventNow = function (code, details) {
   mgr.pendingSince = Date.now() - MESSAGE_DEBOUNCE_MS - 1;

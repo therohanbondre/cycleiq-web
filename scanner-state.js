@@ -57,6 +57,11 @@ const SCAN_CFG = {
   // Corner movement between frames (camera pixels) to reset stability
   CORNER_MOVEMENT_RESET_PX: 12,
 
+  // Content-based motion: luminance delta in a corner patch that resets the
+  // stability window (guide-corner positions are constant, so they cannot
+  // detect cassette or camera movement on their own).
+  CORNER_LUM_DELTA_RESET: 30,
+
   // Safety margin inset from guide edge for corner checks (% of guide w/h)
   CORNER_INSET_FRAC: 0.02,
 };
@@ -78,6 +83,7 @@ let scannerState     = ScanState.SEARCHING;
 let stableFrames     = 0;
 let stableStartMs    = 0;
 let lastCornerPos    = null;   // {TL,TR,BL,BR} in camera pixels — for movement detection
+let lastCornerLum    = null;   // measured corner-patch luminances — content-based motion
 let captureTriggered = false;  // prevent duplicate triggers in one sweep
 let validationBusy   = false;  // prevent overlapping async validations
 
@@ -128,6 +134,7 @@ function resetToSearching(reason) {
   stableStartMs    = 0;
   captureTriggered = false;
   lastCornerPos    = null;
+  lastCornerLum    = null;
   frameChecks      = Object.fromEntries(Object.keys(frameChecks).map(k => [k, false]));
   transitionTo(ScanState.SEARCHING);
 }
@@ -304,19 +311,22 @@ function _checkCorners(canvas, guide, map, guideBrightness) {
 
   const TL = _lum(TLd, 4), TR = _lum(TRd, 4), BL = _lum(BLd, 4), BR = _lum(BRd, 4);
 
-  // Store corner positions for movement detection
+  // Store corner positions and their measured luminances. The luminances feed
+  // the content-based movement detector (positions are guide-derived and
+  // constant for a static camera, so they alone can never detect motion).
   const corners = {
     TL: { x: camGuide.x + PAD + cW/2,                        y: camGuide.y + PAD + cH/2 },
     TR: { x: camGuide.x + camGuide.w - PAD - cW/2,           y: camGuide.y + PAD + cH/2 },
     BL: { x: camGuide.x + PAD + cW/2,                        y: camGuide.y + camGuide.h - PAD - cH/2 },
     BR: { x: camGuide.x + camGuide.w - PAD - cW/2,           y: camGuide.y + camGuide.h - PAD - cH/2 },
   };
+  const lums = { TL, TR, BL, BR };
 
   if (TL < min) return { ok: false, reason: "Place the complete test strip inside the rectangular guide.",    corners };
   if (TR < min) return { ok: false, reason: "Place the complete test strip inside the rectangular guide.",   corners };
   if (BL < min) return { ok: false, reason: "Place the complete test strip inside the rectangular guide.", corners };
   if (BR < min) return { ok: false, reason: "Place the complete test strip inside the rectangular guide.", corners };
-  return { ok: true, corners };
+  return { ok: true, corners, lums };
 }
 
 // ─────────────────────────────────────────────────────────
@@ -462,21 +472,20 @@ function _checkReadingWindowLight(canvas, guide, map) {
   return { ok: true, mean };
 }
 
-function _checkMovement(newCorners) {
-  if (!lastCornerPos || !newCorners) {
-    lastCornerPos = newCorners;
-    return { moved: false };
-  }
-  for (const key of ["TL", "TR", "BL", "BR"]) {
-    if (!lastCornerPos[key] || !newCorners[key]) continue;
-    const dx = newCorners[key].x - lastCornerPos[key].x;
-    const dy = newCorners[key].y - lastCornerPos[key].y;
-    const dist = Math.sqrt(dx*dx + dy*dy);
-    if (dist > SCAN_CFG.CORNER_MOVEMENT_RESET_PX) {
-      lastCornerPos = newCorners;
-      return { moved: true, dist: dist.toFixed(1), key };
+function _checkMovement(newCorners, lums) {
+  // Content-based motion: a large luminance change in any corner patch means
+  // the cassette or camera moved between validated frames.
+  if (lastCornerLum && lums) {
+    for (const key of ["TL", "TR", "BL", "BR"]) {
+      if (lastCornerLum[key] == null || lums[key] == null) continue;
+      if (Math.abs(lums[key] - lastCornerLum[key]) > SCAN_CFG.CORNER_LUM_DELTA_RESET) {
+        lastCornerLum = lums;
+        lastCornerPos = newCorners;
+        return { moved: true, lumDelta: Math.abs(lums[key] - lastCornerLum[key] || 0), key };
+      }
     }
   }
+  lastCornerLum = lums || lastCornerLum;
   lastCornerPos = newCorners;
   return { moved: false };
 }
@@ -548,7 +557,7 @@ async function strictValidateFrame(canvas, videoEl, testType) {
     if (!idResult.ok) { transitionTo(ScanState.VALIDATING); return _fail(idResult.reason, idResult.event || "UNKNOWN_TEST_TYPE"); }
 
     // ── All structural checks passed — check movement/stability ──
-    const moveCheck = _checkMovement(cCheck.corners);
+    const moveCheck = _checkMovement(cCheck.corners, cCheck.lums);
     if (moveCheck.moved) {
       stableFrames  = 0;
       stableStartMs = 0;
@@ -618,9 +627,9 @@ async function _checkTestType(canvas, guide, map, expectedType) {
     if (!templatesLoaded) {
       // Reference templates unavailable — cannot verify the printed label.
       // Reject rather than guess: the type must never be inferred from the
-      // selected scanner mode, filename, cache or overlay text.
-      return { ok: false, lhConfirmed: null, fshDetected: false, event: "TEST_LABEL_UNREADABLE",
-        reason: "Make sure the printed LH Test or FSH Test label is clearly visible." };
+      // selected scanner mode, cached data or overlay text.
+      return { ok: false, lhConfirmed: null, fshDetected: false, event: "UNKNOWN_TEST_TYPE",
+        reason: "Unknown test strip. Please use a CycleIQ LH or FSH cassette." };
     }
 
     const nccMargin = Math.abs((idResult.nccLH || 0) - (idResult.nccFSH || 0));
@@ -649,7 +658,7 @@ async function _checkTestType(canvas, guide, map, expectedType) {
     // UNKNOWN cassette (classification evidence insufficient) → reject.
     if (idResult.detected === "UNKNOWN" || !idResult.confident) {
       return { ok: false, lhConfirmed: null, fshDetected: false, event: "UNKNOWN_TEST_TYPE",
-        reason: "Use a supported CycleIQ test strip and keep its printed label visible." };
+        reason: "Unknown test strip. Please use a CycleIQ LH or FSH cassette." };
     }
 
     return {
@@ -660,8 +669,8 @@ async function _checkTestType(canvas, guide, map, expectedType) {
   }
 
   // validator.js not loaded at all — type cannot be verified → reject.
-  return { ok: false, lhConfirmed: null, fshDetected: false, event: "TEST_LABEL_UNREADABLE",
-    reason: "Make sure the printed LH Test or FSH Test label is clearly visible." };
+  return { ok: false, lhConfirmed: null, fshDetected: false, event: "UNKNOWN_TEST_TYPE",
+    reason: "Unknown test strip. Please use a CycleIQ LH or FSH cassette." };
 }
 
 // ─────────────────────────────────────────────────────────
@@ -740,14 +749,12 @@ function _applyStrictResult(result, testMode) {
     _setCaptureButtonEnabled(true);
     if (typeof updateScannerStatus === "function")
       updateScannerStatus("READY_TO_CAPTURE", { scanId: mgrScanId() });
-    if (!captureTriggered) {
+  if (!captureTriggered) {
       captureTriggered = true;
       setAligned(true, "Perfect Alignment! Ready to capture.");
-      if (typeof startScanLine === "function" && !scanning && !analysing) {
-        if (typeof executeCaptureAndAnalyse === "function") {
-          executeCaptureAndAnalyse();
-        }
-      }
+      // Capture is USER-INITIATED: the enabled capture icon (or the scan
+      // sweep started by tapping it) owns the capture action. The gate only
+      // arms permission and announces readiness — it never captures by itself.
     }
   } else {
     captureTriggered = false;
