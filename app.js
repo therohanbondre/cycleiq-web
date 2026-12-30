@@ -57,12 +57,16 @@ const SCAN_DURATION_MS = 1800;
 // passed for the required stable-frame window. The permission carries a
 // freshness timestamp; anything older than the TTL is treated as invalid
 // (cassette moved, camera hiccup, validation loop stalled).
-const CAPTURE_PERMISSION_TTL_MS = 600;
+// CAPTURE_PERMISSION_TTL_MS is defined in scanner-state.js (which loads
+// before this file). Declaring it here would cause a SyntaxError.
 
 function capturePermissionFresh() {
   if (!window.__cycleIQCaptureAllowed) return false;
   const age = performance.now() - (window.__cycleIQCaptureAllowedAt || 0);
-  return age <= CAPTURE_PERMISSION_TTL_MS;
+  // Read TTL from scanner-state.js global (600 ms); fall back to 600 if not set.
+  const ttl = (typeof CAPTURE_PERMISSION_TTL_MS !== "undefined")
+              ? CAPTURE_PERMISSION_TTL_MS : 600;
+  return age <= ttl;
 }
 
 // Diagnostic state
