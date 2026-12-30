@@ -11,36 +11,58 @@ SGF-09,"AND gate denies capture when noGlareShadow fails alone",PASS
 SGF-10,"AND gate denies capture when assaySignalsValid fails alone",PASS
 SGF-11,"AND gate denies capture when typeMatchesScanner fails alone",PASS
 SGF-12,"AND gate denies capture when frameStable fails alone",PASS
-SGF-11,"No weighted-average scoring in scanner-state gate",PASS
-SGF-12,"Capture permission defaults to DENIED",PASS
-SGF-13,"Capture button starts disabled",PASS
-SGF-14,"capture() guarded by fresh-permission check",PASS
-SGF-15,"Programmatic executeCaptureAndAnalyse() also guarded",PASS
-SGF-16,"Stale-permission TTL defined",PASS
-SGF-17,"Watchdog auto-disables stale permission",PASS
-SGF-18,"Fresh permission (100ms) accepted",PASS
-SGF-19,"Stale permission (900ms) rejected",PASS
-SGF-20,"Denied permission rejected at any age",PASS
-SGF-21,"Stability window = 750 ms (within 500–1000 ms)",PASS
-SGF-22,"Stability requires 10 consecutive valid frames",PASS
-SGF-23,"Cassette movement resets stability",PASS
-SGF-24,"Exact message present: "Place the complete test strip inside the rectang…"",PASS
-SGF-25,"Exact message present: "Incorrect strip orientation. Rotate the strip in…"",PASS
-SGF-26,"Exact message present: "Keep C, R and T on the left side and LH Test on …"",PASS
-SGF-27,"Exact message present: "Remove glare or shadow from the test strip.…"",PASS
-SGF-28,"Exact message present: "Insufficient lighting. Move to a brighter area.…"",PASS
-SGF-29,"Exact message present: "Too much brightness. Reduce the light or disable…"",PASS
-SGF-30,"Exact message present: "Image is blurry. Hold the camera steady and focu…"",PASS
-SGF-31,"Exact message present: "FSH test strip detected. You are using the LH sc…"",PASS
-SGF-32,"Exact message present: "LH test strip detected. You are using the FSH sc…"",PASS
-SGF-33,"Exact message present: "Unknown test strip. Please use a CycleIQ LH or F…"",PASS
-SGF-34,"Exact message present: "Perfect Alignment! Ready to capture.…"",PASS
-SGF-35,"UNKNOWN or low-confidence cassette rejected",PASS
-SGF-36,"Missing reference templates rejects instead of guessing",PASS
-SGF-37,"Old conservative pass-to-backend path removed",PASS
-SGF-38,"No type inference from filename/cache/previous scan",PASS
-SGF-39,"C/R/T + right-label checks read canvas pixels only",PASS
-SGF-40,"Auto-capture fires at most once per validated sweep",PASS
-SGF-41,"Concurrent duplicate analysis blocked by analysing flag",PASS
-SGF-42,"Captured frame must match validated preview (luminance delta guard)",PASS
-SGF-43,"validator.js NCC identification with confidence gating",PASS
+SGF-13,"No weighted-average scoring in scanner-state gate",PASS
+SGF-14,"Capture permission defaults to DENIED",PASS
+SGF-15,"Capture button starts disabled",PASS
+SGF-16,"capture() guarded by fresh-permission check",PASS
+SGF-17,"Programmatic executeCaptureAndAnalyse() also guarded",PASS
+SGF-18,"Stale-permission TTL defined",PASS
+SGF-19,"Watchdog auto-disables stale permission",PASS
+SGF-20,"Fresh permission (100ms) accepted",PASS
+SGF-21,"Stale permission (1500ms) rejected",PASS
+SGF-22,"Denied permission rejected at any age",PASS
+SGF-23,"Capture permission TTL is at least 1000ms (prevents premature stale-out on slow devices)",PASS
+SGF-24,"Stability window = 750 ms (within 500–1000 ms)",PASS
+SGF-25,"Stability requires 10 consecutive valid frames",PASS
+SGF-26,"Cassette movement resets stability",PASS
+SGF-27,"Exact message present: "Place the complete test strip inside the rectangular gu…"",PASS
+SGF-28,"Exact message present: "Incorrect strip orientation. Rotate the strip into the …"",PASS
+SGF-29,"Exact message present: "Keep C, R and T on the left side and LH Test on the rig…"",PASS
+SGF-30,"Exact message present: "Remove glare or shadow from the test strip.…"",PASS
+SGF-31,"Exact message present: "Insufficient lighting. Move to a brighter area.…"",PASS
+SGF-32,"Exact message present: "Too much brightness. Reduce the light or disable the fl…"",PASS
+SGF-33,"Exact message present: "Image is blurry. Hold the camera steady and focus on th…"",PASS
+SGF-34,"Exact message present: "FSH test strip detected. You are using the LH scanner. …"",PASS
+SGF-35,"Exact message present: "LH test strip detected. You are using the FSH scanner. …"",PASS
+SGF-36,"Exact message present: "Unknown test strip. Please use a CycleIQ LH or FSH cass…"",PASS
+SGF-37,"Exact message present: "Preparing strip identification. Please wait.…"",PASS
+SGF-38,"Exact message present: "Unable to load strip recognition. Please retry.…"",PASS
+SGF-39,"Exact message present: "Perfect Alignment! Ready to capture.…"",PASS
+SGF-40,"UNKNOWN or low-confidence cassette rejected in live gate",PASS
+SGF-41,"LOADING template state blocks capture",PASS
+SGF-42,"FAILED template state blocks capture and shows retry message",PASS
+SGF-43,"NOT_STARTED triggers initTemplates() and blocks current frame",PASS
+SGF-44,"identifyTestType unavailable after READY → programming error rejection (not ok:true)",PASS
+SGF-45,"identifyTestType exception → strict rejection, not silent pass",PASS
+SGF-46,"null idResult → reject with unknown-strip message",PASS
+SGF-47,"Old conservative pass-to-backend path removed",PASS
+SGF-48,"idResult.templateState checked after identification",PASS
+SGF-49,"validator.js exports explicit TemplateState enum",PASS
+SGF-50,"validator.js has initTemplates() as template loading entry point",PASS
+SGF-51,"validator.js has retryTemplates() for FAILED recovery",PASS
+SGF-52,"Concurrent initTemplates() calls coalesced (no duplicate network requests)",PASS
+SGF-53,"Failed template load not permanently cached",PASS
+SGF-54,"identifyTestType returns templateState in its result",PASS
+SGF-55,"identifyTestType returns UNKNOWN (no guess) when templates not READY",PASS
+SGF-56,"validateCapturedImage emits TEMPLATES_LOADING/FAILED codes on unready templates",PASS
+SGF-57,"validateCapturedImage rejects UNKNOWN strictly without passing to backend",PASS
+SGF-58,"events.js defines TEMPLATES_LOADING and TEMPLATES_FAILED event codes",PASS
+SGF-59,"events.js wires retryTemplates as a suggested action for TEMPLATES_FAILED",PASS
+SGF-60,"No type inference from filename/cache/previous scan",PASS
+SGF-61,"C/R/T + right-label checks read canvas pixels only",PASS
+SGF-62,"Auto-capture fires at most once per validated sweep",PASS
+SGF-63,"Concurrent duplicate analysis blocked by analysing flag",PASS
+SGF-64,"Captured frame must match validated preview (luminance delta guard)",PASS
+SGF-65,"validator.js NCC identification with confidence gating",PASS
+SGF-66,"app.js triggers both initTemplates and startCamera (independent)",PASS
+SGF-67,"initTemplates() is fire-and-forget (camera does not await template loading)",PASS

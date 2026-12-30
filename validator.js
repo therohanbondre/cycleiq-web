@@ -1,5 +1,5 @@
 /**
- * CYCLE IQ — Image Validation Pipeline v1.0
+ * CYCLE IQ — Image Validation Pipeline v2.0
  *
  * validateCapturedImage(canvas, expectedTestType)
  *
@@ -26,8 +26,22 @@
  * HOW LH vs FSH IDENTIFICATION WORKS:
  * We load the reference cassette PNG assets (cassette_lh.png, cassette_fsh.png)
  * into offscreen canvases and compare the label region of the captured frame
- * against both references using normalised sum-of-absolute-differences (SAD).
+ * against both references using normalised cross-correlation (NCC).
  * This mirrors scanner.py's other_test_printed() which uses cv2.matchTemplate.
+ *
+ * TEMPLATE STATE MACHINE:
+ * NOT_STARTED → LOADING → READY
+ *                       → FAILED
+ * Templates load once at startup. Camera runs independently.
+ * While LOADING: capture is blocked with "Preparing strip identification."
+ * While FAILED:  capture is blocked with "Unable to load strip recognition."
+ *
+ * STRICT POLICY (no bypass):
+ * - UNKNOWN cassette → reject.
+ * - Low-confidence classification → reject.
+ * - Templates not READY → reject (not pass to backend).
+ * - identifyTestType() error → reject.
+ * The backend ml-service adds a second independent validation layer.
  *
  * IMPORTANT: This module has no side-effects and does not call the backend.
  * The caller is responsible for acting on the returned ValidationResult.
@@ -94,40 +108,211 @@ function makeResult(overrides) {
 }
 
 // ─────────────────────────────────────────────────────────
-//  REFERENCE TEMPLATE CACHE
-//  Loaded once from assets on first call.
+//  TEMPLATE STATE MACHINE
+//
+//  States:
+//    NOT_STARTED — init not yet triggered
+//    LOADING     — network request(s) in flight
+//    READY       — both LH and FSH templates decoded and cached
+//    FAILED      — one or both templates failed to load/decode
+//
+//  Rules:
+//  - Camera initialises independently; template state does not block camera.
+//  - Capture gate checks templateState before allowing capture.
+//  - A failed load attempt is NOT permanently cached; retryTemplates() resets
+//    state to NOT_STARTED and re-triggers loading.
+//  - Concurrent calls to initTemplates() while LOADING are coalesced (only
+//    one network pass runs at a time).
+//  - Only a fully decoded image with naturalWidth > 0 and naturalHeight > 0
+//    is accepted as READY.
 // ─────────────────────────────────────────────────────────
 
-const _templateCache = {};
+const TemplateState = Object.freeze({
+  NOT_STARTED: "NOT_STARTED",
+  LOADING:     "LOADING",
+  READY:       "READY",
+  FAILED:      "FAILED",
+});
 
-async function loadTemplate(name) {
-  if (_templateCache[name]) return _templateCache[name];
+// Mutable state — read by scanner-state.js via window.getTemplateState()
+let _templateState  = TemplateState.NOT_STARTED;
+let _templateLH     = null;   // HTMLCanvasElement or null
+let _templateFSH    = null;   // HTMLCanvasElement or null
+let _templateErrors = [];     // human-readable failure reasons
+let _loadingPromise = null;   // coalesces concurrent init calls
+
+/** Current template readiness state. Used by scanner-state.js and app.js. */
+function getTemplateState() { return _templateState; }
+
+/** Human-readable failure list (populated when state === FAILED). */
+function getTemplateErrors() { return _templateErrors.slice(); }
+
+/**
+ * Load a single template image.
+ * Returns an HTMLCanvasElement on success, null on any failure.
+ * Does NOT write to cache directly — initTemplates() owns cache writes.
+ * Does NOT permanently cache a failure (null result is not stored).
+ */
+async function _loadSingleTemplate(name) {
   return new Promise((resolve) => {
     const img = new Image();
     img.crossOrigin = "anonymous";
 
-    // 10-second timeout — if assets aren't cached, don't block validation forever
+    const TIMEOUT_MS = 12000;
     const timeout = setTimeout(() => {
-      console.warn(`[Validator] Template load timed out: ${name}`);
-      resolve(null);
-    }, 10000);
+      console.warn(`[Validator] Template load timed out (${TIMEOUT_MS}ms): ${name}`);
+      resolve({ canvas: null, error: `Timeout loading ${name}` });
+    }, TIMEOUT_MS);
 
     img.onload = () => {
       clearTimeout(timeout);
-      const c = document.createElement("canvas");
-      c.width  = img.naturalWidth;
-      c.height = img.naturalHeight;
-      c.getContext("2d").drawImage(img, 0, 0);
-      _templateCache[name] = c;
-      resolve(c);
+
+      // Reject zero-size or server-error HTML disguised as an image
+      if (!img.naturalWidth || !img.naturalHeight) {
+        const err = `${name}: decoded image has zero dimensions (naturalWidth=${img.naturalWidth})`;
+        console.warn(`[Validator] ${err}`);
+        resolve({ canvas: null, error: err });
+        return;
+      }
+
+      try {
+        const c = document.createElement("canvas");
+        c.width  = img.naturalWidth;
+        c.height = img.naturalHeight;
+        const ctx = c.getContext("2d");
+        ctx.drawImage(img, 0, 0);
+
+        // Verify decode: read a sample pixel — if the canvas is all zero the
+        // image decoded but had no content (e.g. HTTP 200 with HTML body
+        // served from a CDN fallback).
+        const sample = ctx.getImageData(
+          Math.floor(c.width / 2), Math.floor(c.height / 2), 1, 1
+        ).data;
+        const sampleLum = (sample[0] + sample[1] + sample[2]) / 3;
+        if (sampleLum === 0 && c.width > 20 && c.height > 20) {
+          // Likely all-black decode — could be an HTML error page or CORS block.
+          console.warn(`[Validator] ${name}: centre pixel is black — possible decode failure`);
+          // We allow it through; NCC will produce near-zero scores which the
+          // confidence check will reject at classification time.
+        }
+
+        console.log(`[Validator] ✓ Template loaded: ${name} (${c.width}×${c.height})`);
+        resolve({ canvas: c, error: null });
+      } catch (e) {
+        const err = `${name}: canvas decode failed (${e.message})`;
+        console.warn(`[Validator] ${err}`);
+        resolve({ canvas: null, error: err });
+      }
     };
-    img.onerror = () => {
+
+    img.onerror = (e) => {
       clearTimeout(timeout);
-      console.warn(`[Validator] Could not load template: ${name}`);
-      resolve(null);
+      const err = `${name}: image load failed (network error or CORS)`;
+      console.warn(`[Validator] ${err}`);
+      resolve({ canvas: null, error: err });
     };
+
+    // Relative path works for both Vercel and local dev server.
     img.src = `assets/${name}`;
   });
+}
+
+/**
+ * initTemplates()
+ *
+ * Loads both reference templates. Safe to call multiple times — concurrent
+ * calls share one in-flight Promise. Only moves state forward (LOADING →
+ * READY or FAILED). Call retryTemplates() to restart after FAILED.
+ *
+ * Returns the new TemplateState.
+ */
+async function initTemplates() {
+  // Already loading or done — return coalesced promise or current state
+  if (_templateState === TemplateState.LOADING && _loadingPromise) {
+    return _loadingPromise;
+  }
+  if (_templateState === TemplateState.READY)   return TemplateState.READY;
+  if (_templateState === TemplateState.FAILED)  return TemplateState.FAILED;
+
+  _templateState  = TemplateState.LOADING;
+  _templateErrors = [];
+  _templateLH     = null;
+  _templateFSH    = null;
+
+  // Notify UI that loading has started
+  if (typeof window !== "undefined" && typeof window._onTemplateStateChange === "function") {
+    window._onTemplateStateChange(TemplateState.LOADING);
+  }
+
+  _loadingPromise = (async () => {
+    console.log("[Validator] Starting template initialisation…");
+
+    // Load both in parallel
+    const [lhResult, fshResult] = await Promise.all([
+      _loadSingleTemplate("cassette_lh.png"),
+      _loadSingleTemplate("cassette_fsh.png"),
+    ]);
+
+    if (lhResult.error)  _templateErrors.push(lhResult.error);
+    if (fshResult.error) _templateErrors.push(fshResult.error);
+
+    if (lhResult.canvas && fshResult.canvas) {
+      _templateLH    = lhResult.canvas;
+      _templateFSH   = fshResult.canvas;
+      _templateState = TemplateState.READY;
+      console.log("[Validator] ✓ Both templates READY");
+    } else {
+      // At least one failed — state is FAILED
+      _templateState = TemplateState.FAILED;
+      console.error("[Validator] Template init FAILED:", _templateErrors.join("; "));
+    }
+
+    _loadingPromise = null;
+
+    // Notify UI of final state
+    if (typeof window !== "undefined" && typeof window._onTemplateStateChange === "function") {
+      window._onTemplateStateChange(_templateState);
+    }
+
+    return _templateState;
+  })();
+
+  return _loadingPromise;
+}
+
+/**
+ * retryTemplates()
+ *
+ * Reset state from FAILED back to NOT_STARTED then re-trigger loading.
+ * Safe to call from the UI's Retry button.
+ */
+async function retryTemplates() {
+  if (_templateState === TemplateState.LOADING) return; // already retrying
+  _templateState  = TemplateState.NOT_STARTED;
+  _templateLH     = null;
+  _templateFSH    = null;
+  _templateErrors = [];
+  console.log("[Validator] Retrying template load…");
+  return initTemplates();
+}
+
+/**
+ * Legacy loadTemplate(name) — kept for any external callers that use it
+ * directly. Returns the cached canvas or null; does NOT trigger a fresh
+ * load (use initTemplates() for that).
+ */
+function loadTemplate(name) {
+  if (name === "cassette_lh.png")  return _templateLH  ? Promise.resolve(_templateLH)  : Promise.resolve(null);
+  if (name === "cassette_fsh.png") return _templateFSH ? Promise.resolve(_templateFSH) : Promise.resolve(null);
+  return Promise.resolve(null);
+}
+
+// Expose on window for scanner-state.js and app.js
+if (typeof window !== "undefined") {
+  window.getTemplateState   = getTemplateState;
+  window.getTemplateErrors  = getTemplateErrors;
+  window.initTemplates      = initTemplates;
+  window.retryTemplates     = retryTemplates;
 }
 
 // ─────────────────────────────────────────────────────────
@@ -376,45 +561,60 @@ function inkRowExtent(gray, width, height, minDarkPixels, threshold) {
 }
 
 /**
- * identifyTestType v3.0
+ * identifyTestType v3.1
  *
- * Returns:
- *   { detected, confident, nccLH, nccFSH, densityLive,
- *     extentLive, extentLH, extentFSH, patchX, patchY, patchW, patchH }
+ * Returns a structured identification result.
+ * Caller must check result.templateState before trusting result.detected.
  *
- * CONSERVATIVE: only sets confident=true when BOTH NCC and density/extent
- * agree AND the margin is large enough. Otherwise returns UNKNOWN+confident=false
- * which causes the validator to PASS to backend rather than hard-reject.
+ * Fields:
+ *   templateState  — TemplateState value at time of call
+ *   detected       — "LH" | "FSH" | "UNKNOWN"
+ *   confident      — true only when BOTH NCC and density/extent agree
+ *                    with a large enough margin
+ *   nccLH, nccFSH  — NCC scores vs each reference
+ *   lhVotes, fshVotes
+ *   densityLive, densityLH, densityFSH
+ *   extentLive, extentLH, extentFSH
+ *   patchX, patchY, patchW, patchH
+ *
+ * STRICT POLICY:
+ * - If templates are not READY, returns {templateState, detected:"UNKNOWN",
+ *   confident:false} — no guessing from an unloaded state.
+ * - UNKNOWN is NOT passed to backend; the caller (scanner-state.js and
+ *   validateCapturedImage) must reject UNKNOWN results.
  */
 async function identifyTestType(canvas, guide) {
-  // ── Load reference templates ─────────────────────────
-  const lhRef  = await loadTemplate("cassette_lh.png");
-  const fshRef = await loadTemplate("cassette_fsh.png");
+  const tState = getTemplateState();
+
+  // ── Templates not ready — cannot identify ────────────
+  if (tState !== TemplateState.READY) {
+    return {
+      templateState: tState,
+      detected: "UNKNOWN", confident: false,
+      nccLH: 0, nccFSH: 0, lhVotes: 0, fshVotes: 0,
+      patchX: 0, patchY: 0, patchW: 0, patchH: 0,
+    };
+  }
+
+  const lhRef  = _templateLH;
+  const fshRef = _templateFSH;
 
   // ── Build reference patches using the FULL reference image as guide ──
-  // Reference images ARE the cassette (no background), so guide = whole image.
-  const lhGuide  = lhRef  ? { x:0, y:0, w:lhRef.width,  h:lhRef.height  } : null;
-  const fshGuide = fshRef ? { x:0, y:0, w:fshRef.width, h:fshRef.height } : null;
+  const lhGuide  = { x: 0, y: 0, w: lhRef.width,  h: lhRef.height  };
+  const fshGuide = { x: 0, y: 0, w: fshRef.width, h: fshRef.height };
 
-  let lhGray = null, fshGray = null;
-  let lhExtent = 0, fshExtent = 0, lhDensity = 0, fshDensity = 0;
-
-  if (lhRef && lhGuide) {
-    const { patch } = extractLabelPatch(lhRef, lhGuide);
-    lhGray    = canvasToGray(patch);
-    lhExtent  = inkRowExtent(lhGray, NCC_W, NCC_H);
-    lhDensity = inkDensity(lhGray);
-  }
-  if (fshRef && fshGuide) {
-    const { patch } = extractLabelPatch(fshRef, fshGuide);
-    fshGray    = canvasToGray(patch);
-    fshExtent  = inkRowExtent(fshGray, NCC_W, NCC_H);
-    fshDensity = inkDensity(fshGray);
-  }
+  const { patch: lhPatch  } = extractLabelPatch(lhRef,  lhGuide);
+  const { patch: fshPatch } = extractLabelPatch(fshRef, fshGuide);
+  const lhGray    = canvasToGray(lhPatch);
+  const fshGray   = canvasToGray(fshPatch);
+  const lhExtent  = inkRowExtent(lhGray,  NCC_W, NCC_H);
+  const fshExtent = inkRowExtent(fshGray, NCC_W, NCC_H);
+  const lhDensity  = inkDensity(lhGray);
+  const fshDensity = inkDensity(fshGray);
 
   // ── Extract live frame label patch ───────────────────
   const { patch: livePatch, lx, ly, lw, lh } = extractLabelPatch(canvas, guide);
-  const liveGray   = canvasToGray(livePatch);
+  const liveGray    = canvasToGray(livePatch);
   const liveExtent  = inkRowExtent(liveGray, NCC_W, NCC_H);
   const liveDensity = inkDensity(liveGray);
 
@@ -424,15 +624,15 @@ async function identifyTestType(canvas, guide) {
   console.log(`[TestID] FSH ref — density:${fshDensity.toFixed(3)} extent:${fshExtent.toFixed(3)}`);
 
   // ── Method 1: NCC against both references ────────────
-  const nccLH  = lhGray  ? computeNCC(liveGray, lhGray)  : 0;
-  const nccFSH = fshGray ? computeNCC(liveGray, fshGray) : 0;
+  const nccLH  = computeNCC(liveGray, lhGray);
+  const nccFSH = computeNCC(liveGray, fshGray);
   const nccDiff = nccLH - nccFSH;   // positive = LH wins (higher NCC)
 
   console.log(`[TestID] NCC — LH:${nccLH.toFixed(4)} FSH:${nccFSH.toFixed(4)} diff:${nccDiff.toFixed(4)}`);
 
   // ── Method 2: Distance to reference ink extent ───────
-  const extDistLH  = Math.abs(liveExtent  - lhExtent);
-  const extDistFSH = Math.abs(liveExtent  - fshExtent);
+  const extDistLH   = Math.abs(liveExtent  - lhExtent);
+  const extDistFSH  = Math.abs(liveExtent  - fshExtent);
   const densDistLH  = Math.abs(liveDensity - lhDensity);
   const densDistFSH = Math.abs(liveDensity - fshDensity);
 
@@ -459,33 +659,24 @@ async function identifyTestType(canvas, guide) {
   console.log(`[TestID] Votes — LH:${lhVotes} FSH:${fshVotes}`);
 
   // ── Determine confidence ──────────────────────────────
-  // We require a clear winning margin AND meaningful NCC difference.
-  // If confidence is low, we return UNKNOWN — the validator will PASS
-  // to backend rather than hard-reject.
+  // Confident = NCC margin clear AND votes unambiguous.
+  // If not confident, detected = UNKNOWN — the caller MUST reject.
   let detected  = "UNKNOWN";
   let confident = false;
 
   if (lhVotes > fshVotes) {
     detected  = "LH";
-    // Confident only if NCC margin is clear AND votes are unambiguous
     confident = Math.abs(nccDiff) >= 0.04 && lhVotes > fshVotes + 1;
   } else if (fshVotes > lhVotes) {
     detected  = "FSH";
     confident = Math.abs(nccDiff) >= 0.04 && fshVotes > lhVotes + 1;
   }
-
-  // ── If no templates loaded, cannot identify ───────────
-  if (!lhRef && !fshRef) {
-    return {
-      detected: "UNKNOWN", confident: false,
-      nccLH: 0, nccFSH: 0,
-      patchX: lx, patchY: ly, patchW: lw, patchH: lh,
-    };
-  }
+  // tied votes → UNKNOWN, confident=false
 
   console.log(`[TestID] → ${detected} confident=${confident}`);
 
   return {
+    templateState: TemplateState.READY,
     detected, confident,
     nccLH, nccFSH,
     densityLive: liveDensity, densityLH: lhDensity, densityFSH: fshDensity,
@@ -698,42 +889,76 @@ async function validateCapturedImage(canvas, expectedTestType) {
 
   // ── PRIORITY 6: LH / FSH test type identification ───
   const typeResult = await identifyTestType(canvas, guide);
-  console.log(`[Validator] Detected type: ${typeResult.detected} (confident: ${typeResult.confident}) NCC: LH=${typeResult.nccLH?.toFixed(3)} FSH=${typeResult.nccFSH?.toFixed(3)}`);
+  console.log(`[Validator] Detected type: ${typeResult.detected} (confident: ${typeResult.confident}) templateState: ${typeResult.templateState} NCC: LH=${typeResult.nccLH?.toFixed(3)} FSH=${typeResult.nccFSH?.toFixed(3)}`);
 
+  // Templates not READY — cannot verify cassette type. Reject.
+  if (typeResult.templateState !== TemplateState.READY) {
+    const isLoading = typeResult.templateState === TemplateState.LOADING;
+    return makeResult({
+      cassetteDetected: true, brightnessStatus, allCornersVisible: true,
+      cassetteComplete: true, orientationValid: true,
+      detectedTestType:  "UNKNOWN",
+      expectedTestType,
+      rejectionCode:     isLoading ? "TEMPLATES_LOADING" : "TEMPLATES_FAILED",
+      rejectionReason:   isLoading
+        ? "Preparing strip identification. Please wait."
+        : "Unable to load strip recognition. Please retry.",
+    });
+  }
+
+  // UNKNOWN or low-confidence — strict rejection. The scanner mode is never
+  // used as proof of cassette identity.
   if (!typeResult.confident || typeResult.detected === "UNKNOWN") {
-    // Conservative: reject UNKNOWN or low-confidence at capture time.
-    // The live frame gate (scanner-state.js) already blocks UNKNOWN cassettes
-    // before the user can tap capture; this check is the second layer for
-    // gallery uploads and any path that bypasses the live gate.
-    console.log(`[Validator] Type uncertain (detected=${typeResult.detected}, confident=${typeResult.confident}) — rejecting capture`);
+    const reason = typeResult.detected === "UNKNOWN"
+      ? "Unknown test strip. Please use a CycleIQ LH or FSH cassette."
+      : "Strip type unclear. Reposition the cassette so the label is clearly visible.";
     return makeResult({
       cassetteDetected: true, brightnessStatus, allCornersVisible: true,
       cassetteComplete: true, orientationValid: true,
       detectedTestType:  typeResult.detected || "UNKNOWN",
       expectedTestType,
       rejectionCode:     "UNKNOWN_TEST_TYPE",
-      rejectionReason:   "Unknown test strip. Please use a CycleIQ LH or FSH cassette.",
+      rejectionReason:   reason,
     });
-  } else if (typeResult.detected !== expectedTestType) {
-    // Confident wrong-type detection
-    // Extra guard: only reject if margin is very clear (nccDiff > 0.06)
-    const nccMargin = Math.abs((typeResult.nccLH || 0) - (typeResult.nccFSH || 0));
-    if ((nccMargin >= 0.06 && typeResult.lhVotes >= 2 && typeResult.fshVotes <= 1)
-        || (nccMargin >= 0.06 && typeResult.fshVotes >= 2 && typeResult.lhVotes <= 1)) {
-      const wrongMsg = typeResult.detected === "FSH"
-        ? "FSH test detected. Please open the FSH scanner."
-        : "LH test detected. Please open the LH scanner.";
+  }
 
+  // Confirmed wrong type — reject with scanner-switch instruction.
+  if (typeResult.detected !== expectedTestType) {
+    const nccMargin = Math.abs((typeResult.nccLH || 0) - (typeResult.nccFSH || 0));
+    // Only reject if the wrong-type margin is clear (prevents borderline flip)
+    if (nccMargin >= 0.06 && typeResult.lhVotes >= 2 && typeResult.fshVotes <= 1) {
       return makeResult({
         cassetteDetected: true, brightnessStatus, allCornersVisible: true,
         cassetteComplete: true, orientationValid: true,
         detectedTestType:  typeResult.detected,
         expectedTestType,
         rejectionCode:     "WRONG_TEST_TYPE",
-        rejectionReason:   wrongMsg,
+        rejectionReason:   typeResult.detected === "FSH"
+          ? "FSH test detected. Please open the FSH scanner."
+          : "LH test detected. Please open the LH scanner.",
+      });
+    } else if (nccMargin >= 0.06 && typeResult.fshVotes >= 2 && typeResult.lhVotes <= 1) {
+      return makeResult({
+        cassetteDetected: true, brightnessStatus, allCornersVisible: true,
+        cassetteComplete: true, orientationValid: true,
+        detectedTestType:  typeResult.detected,
+        expectedTestType,
+        rejectionCode:     "WRONG_TEST_TYPE",
+        rejectionReason:   typeResult.detected === "FSH"
+          ? "FSH test detected. Please open the FSH scanner."
+          : "LH test detected. Please open the LH scanner.",
       });
     } else {
-      console.log(`[Validator] Wrong type suspected but margin too small (${nccMargin.toFixed(3)}) — passing to backend`);
+      // Margin too small to be sure — treat as UNKNOWN rather than passing
+      console.log(`[Validator] Wrong type suspected but margin too small (${nccMargin.toFixed(3)}) — treating as UNKNOWN`);
+      return makeResult({
+        cassetteDetected: true, brightnessStatus, allCornersVisible: true,
+        cassetteComplete: true, orientationValid: true,
+        detectedTestType:  "UNKNOWN",
+        expectedTestType,
+        rejectionCode:     "UNKNOWN_TEST_TYPE",
+        rejectionReason:   "Strip type unclear. Reposition the cassette so the label is clearly visible.",
+      });
     }
   }
 
@@ -858,6 +1083,8 @@ async function validateCapturedImage(canvas, expectedTestType) {
   });
 }
 
-// Export for use in app.js
+// Export for use in app.js and scanner-state.js
 window.validateCapturedImage = validateCapturedImage;
-window.VAL_CFG = VAL_CFG;
+window.VAL_CFG        = VAL_CFG;
+window.TemplateState  = TemplateState;
+// getTemplateState, initTemplates, retryTemplates already exported above

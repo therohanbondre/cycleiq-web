@@ -292,14 +292,15 @@ async function startCamera() {
 
   // Pre-warm: ping backend health AND pre-load validator templates in parallel.
   // Both are fire-and-forget — capture will not wait for them.
+  // Templates load independently of the camera; camera runs while templates load.
   Promise.all([
     fetch(`${API_BASE}/health`, { method: "GET" })
       .then(r => console.log(`[WakeUp] Backend: ${r.status}`))
       .catch(e => console.log(`[WakeUp] Backend not ready: ${e.message}`)),
-    // Pre-load NCC reference templates so first capture doesn't pay the network cost
-    typeof loadTemplate === "function"
-      ? Promise.all([loadTemplate("cassette_lh.png"), loadTemplate("cassette_fsh.png")])
-          .then(() => console.log("[WakeUp] Templates cached"))
+    // Trigger explicit template state machine (not just loadTemplate).
+    typeof initTemplates === "function"
+      ? initTemplates()
+          .then(state => console.log(`[WakeUp] Templates: ${state}`))
           .catch(() => {})
       : Promise.resolve(),
   ]);
@@ -736,13 +737,23 @@ function retakeCapture() {
 
 // Suggested-action bridge used by the event manager's contextual buttons.
 window.__cycleiqActions = {
-  retry:        retryAnalysis,
-  retake:       retakeCapture,
-  cancel:       cancelAnalysis,
-  help:         showHelp,
-  retryCamera:  startCamera,
-  toggleFlash:  toggleFlash,
-  viewResult:   () => {},
+  retry:           retryAnalysis,
+  retake:          retakeCapture,
+  cancel:          cancelAnalysis,
+  help:            showHelp,
+  retryCamera:     startCamera,
+  toggleFlash:     toggleFlash,
+  viewResult:      () => {},
+  retryTemplates:  () => {
+    if (typeof retryTemplates === "function") {
+      retryTemplates().then(state => {
+        console.log(`[App] Template retry result: ${state}`);
+        if (typeof updateScannerStatus === "function") {
+          updateScannerStatus(state === "READY" ? "NO_CASSETTE" : "TEMPLATES_FAILED");
+        }
+      });
+    }
+  },
 };
 
 async function executeCaptureAndAnalyse() {

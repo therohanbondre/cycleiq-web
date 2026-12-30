@@ -37,7 +37,7 @@ const EVENT_PRIORITY = [
   "EXCESSIVE_TILT", "CASSETTE_TOO_CLOSE", "CASSETTE_TOO_FAR",
   "LOW_CONTRAST", "EXCESSIVE_BACKGROUND", "MULTIPLE_CASSETTES",
   "CRT_WRONG_ORDER", "CLASSIFICATION_CONFLICT", "UNKNOWN_TEST_TYPE", // minor
-  "CAMERA_INITIALIZING",                                   // grey
+  "CAMERA_INITIALIZING", "TEMPLATES_LOADING", "TEMPLATES_FAILED",   // grey/red init
   "STABILIZING",                                           // orange
   "CAPTURING", "IMAGE_CAPTURED", "CAPTURE_VALIDATING",
   "IMAGE_PREPROCESSING", "UPLOADING", "BACKEND_PROCESSING",
@@ -117,6 +117,10 @@ const EVENT_DEFS = {
   CALIBRATION_UNAVAILABLE:   { title: "Unable to calculate result", message: "A reliable hormone measurement could not be generated.", severity: "red", icon: "🧮", color: "#e0533d", captureAllowed: false, calculationAllowed: false, suggestedAction: "help", processingState: "CALIBRATION_COMPLETED" },
   INVALID_API_RESPONSE:      { title: "Unable to retrieve result", message: "Retry the analysis. No result has been generated.", severity: "red", icon: "❗", color: "#e0533d", captureAllowed: false, calculationAllowed: false, suggestedAction: "retry", processingState: "BACKEND_VALIDATED" },
   ANALYSIS_CANCELLED:        { title: "Analysis cancelled", message: "Capture a new image when you are ready.", severity: "grey", icon: "✖️", color: "#8a8a8a", captureAllowed: false, calculationAllowed: false, suggestedAction: "retake", processingState: "IDLE" },
+
+  // ── Template loading states ───────────────────────────────────────────
+  TEMPLATES_LOADING:  { title: "Preparing strip identification", message: "Preparing strip identification. Please wait.", severity: "grey", icon: "⏳", color: "#8a8a8a", captureAllowed: false, calculationAllowed: false, suggestedAction: null, processingState: "CAMERA_INITIALIZING" },
+  TEMPLATES_FAILED:   { title: "Strip recognition unavailable", message: "Unable to load strip recognition. Please retry.", severity: "red", icon: "⚠️", color: "#e0533d", captureAllowed: false, calculationAllowed: false, suggestedAction: "retryTemplates", processingState: "CAMERA_INITIALIZING" },
 };
 
 // Backend error_type -> frontend event code (keeps result screen honest).
@@ -245,7 +249,7 @@ const ACTION_LABELS = {
   retry: "Retry", retake: "Retake", cancel: "Cancel",
   switchTest: "Switch scanner", help: "How to scan",
   retryCamera: "Retry camera", toggleFlash: "Toggle flash",
-  viewResult: "View result",
+  viewResult: "View result", retryTemplates: "Retry",
 };
 
 function runSuggestedAction(action) {

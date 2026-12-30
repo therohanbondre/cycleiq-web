@@ -90,9 +90,13 @@ let validationBusy   = false;  // prevent overlapping async validations
 // STRICT CAPTURE PERMISSION — default DENIED. Capture may only be enabled by
 // an all-mandatory-conditions-pass validation result, and the permission goes
 // stale (auto-disabled) unless a fresh passing frame arrives within the TTL.
+// TTL is set to 1200ms: at ~15 validation fps (every 2nd animation frame,
+// each async call taking ~50-150ms) a valid frame arrives every ~130ms.
+// 600ms was marginal on slow devices. 1200ms gives 8-9 frames of headroom
+// while still auto-disabling promptly when the cassette is removed.
 window.__cycleIQCaptureAllowed    = false;
 window.__cycleIQCaptureAllowedAt  = 0;
-const CAPTURE_PERMISSION_TTL_MS    = 600;
+const CAPTURE_PERMISSION_TTL_MS    = 1200;
 
 // All checks for the current frame
 let frameChecks = {
@@ -607,70 +611,148 @@ function _fail(reason, event) {
 
 // ─────────────────────────────────────────────────────────
 //  LH/FSH TYPE IDENTIFICATION
-//  Wraps the NCC logic already in validator.js (if loaded).
-//  Falls back to "pass" if templates aren't loaded yet.
+//  Wraps the NCC logic in validator.js using the explicit template state.
+//
+//  STRICT LIVE-GATE POLICY:
+//  The live scanning gate enforces the SAME strict rules as the captured-image
+//  validator (validateCapturedImage in validator.js). There is no "pass to
+//  backend" fallback for unverified cassettes.
+//
+//  While templates are LOADING:
+//    → Capture disabled. Status: "Preparing strip identification. Please wait."
+//
+//  If templates FAILED:
+//    → Capture disabled. Status: "Unable to load strip recognition. Please retry."
+//    → UI must show a Retry button that calls retryTemplates().
+//
+//  If templates are READY but cassette is UNKNOWN or classification is low-confidence:
+//    → Capture disabled. Instruct the user to reposition.
+//
+//  If templates are READY and confirmed wrong type:
+//    → Capture disabled. Instruct the user to switch scanners.
+//
+//  If templates are READY and confirmed correct type:
+//    → Proceed to stability accumulation.
+//
+//  The selected scanner mode is NEVER used as proof of cassette identity.
 // ─────────────────────────────────────────────────────────
 
 async function _checkTestType(canvas, guide, map, expectedType) {
-  if (typeof identifyTestType === "function") {
-    let idResult = null;
-    try {
-      const camGuide = _cssRegionToCam(map, guide.x, guide.y, guide.w, guide.h);
-      idResult = await identifyTestType(canvas, camGuide);
-    } catch (e) {
-      console.warn("[StrictVal] identifyTestType error:", e.message);
-      return { ok: false, lhConfirmed: null, fshDetected: false, event: "TEST_LABEL_UNREADABLE",
-        reason: "Make sure the printed LH Test or FSH Test label is clearly visible." };
-    }
+  // ── Template state check ─────────────────────────────
+  const tState = (typeof getTemplateState === "function")
+    ? getTemplateState()
+    : "NOT_STARTED";
 
-    const templatesLoaded = idResult && ("lhVotes" in idResult);
-    if (!templatesLoaded) {
-      // Reference templates unavailable — cannot verify the printed label.
-      // Reject rather than guess: the type must never be inferred from the
-      // selected scanner mode, cached data or overlay text.
-      return { ok: false, lhConfirmed: null, fshDetected: false, event: "UNKNOWN_TEST_TYPE",
-        reason: "Unknown test strip. Please use a CycleIQ LH or FSH cassette." };
-    }
-
-    const nccMargin = Math.abs((idResult.nccLH || 0) - (idResult.nccFSH || 0));
-
-    // Confident WRONG type → immediate rejection with the exact scanner message.
-    const wrongType = idResult.detected !== expectedType
-                      && idResult.detected !== "UNKNOWN"
-                      && idResult.confident
-                      && nccMargin >= SCAN_CFG.NCC_WRONG_TYPE_MARGIN;
-    if (wrongType) {
-      const isFsh = idResult.detected === "FSH";
-      const msg = isFsh
-        ? "FSH test strip detected. You are using the LH scanner. Please switch to the FSH scanner."
-        : "LH test strip detected. You are using the FSH scanner. Please switch to the LH scanner.";
-      return { ok: false, lhConfirmed: false,
-        fshDetected: isFsh, reason: msg, event: isFsh ? "WRONG_TEST_TYPE_FSH" : "WRONG_TEST_TYPE_LH" };
-    }
-
-    // Conflicting classification: votes exist on BOTH sides → reject.
-    if ((idResult.lhVotes || 0) > 0 && (idResult.fshVotes || 0) > 0
-        && idResult.lhVotes === idResult.fshVotes) {
-      return { ok: false, lhConfirmed: null, fshDetected: false, event: "CLASSIFICATION_CONFLICT",
-        reason: "Reposition the strip and scan again." };
-    }
-
-    // UNKNOWN cassette (classification evidence insufficient) → reject.
-    if (idResult.detected === "UNKNOWN" || !idResult.confident) {
-      return { ok: false, lhConfirmed: null, fshDetected: false, event: "UNKNOWN_TEST_TYPE",
-        reason: "Unknown test strip. Please use a CycleIQ LH or FSH cassette." };
-    }
-
+  if (tState === "NOT_STARTED") {
+    // Templates haven't been requested yet — trigger load, block this frame.
+    if (typeof initTemplates === "function") initTemplates();
     return {
-      ok: true,
-      lhConfirmed: idResult.detected === expectedType,
-      fshDetected: idResult.detected === "FSH",
+      ok: false,
+      lhConfirmed: null, fshDetected: false,
+      reason: "Preparing strip identification. Please wait.",
+      event: "TEMPLATES_LOADING",
     };
   }
 
-  // validator.js not loaded at all — type cannot be verified → reject.
-  return { ok: false, lhConfirmed: null, fshDetected: false, event: "UNKNOWN_TEST_TYPE",
-    reason: "Unknown test strip. Please use a CycleIQ LH or FSH cassette." };
+  if (tState === "LOADING") {
+    return {
+      ok: false,
+      lhConfirmed: null, fshDetected: false,
+      reason: "Preparing strip identification. Please wait.",
+      event: "TEMPLATES_LOADING",
+    };
+  }
+
+  if (tState === "FAILED") {
+    return {
+      ok: false,
+      lhConfirmed: null, fshDetected: false,
+      reason: "Unable to load strip recognition. Please retry.",
+      event: "TEMPLATES_FAILED",
+    };
+  }
+
+  // tState === "READY" — templates loaded. Run identification.
+  if (typeof identifyTestType !== "function") {
+    // validator.js loaded but function not found — programming error
+    console.error("[StrictVal] identifyTestType not available after READY state");
+    return {
+      ok: false,
+      lhConfirmed: null, fshDetected: false,
+      reason: "Strip identification unavailable. Please reload the page.",
+      event: "TEMPLATES_FAILED",
+    };
+  }
+
+  let idResult = null;
+  try {
+    const camGuide = _cssRegionToCam(map, guide.x, guide.y, guide.w, guide.h);
+    idResult = await identifyTestType(canvas, camGuide);
+  } catch (e) {
+    console.warn("[StrictVal] identifyTestType threw:", e.message);
+    // Classification error — reject this frame; do not pass unknown to backend.
+    return {
+      ok: false,
+      lhConfirmed: null, fshDetected: false,
+      reason: "Strip identification error. Hold still and try again.",
+      event: "UNKNOWN_TEST_TYPE",
+    };
+  }
+
+  if (!idResult) {
+    return {
+      ok: false,
+      lhConfirmed: null, fshDetected: false,
+      reason: "Unknown test strip. Please use a CycleIQ LH or FSH cassette.",
+      event: "UNKNOWN_TEST_TYPE",
+    };
+  }
+
+  // idResult.templateState is set by identifyTestType v3.1
+  // If templates became unloaded between the check above and here, treat as failed.
+  if (idResult.templateState && idResult.templateState !== "READY") {
+    return {
+      ok: false,
+      lhConfirmed: null, fshDetected: false,
+      reason: "Preparing strip identification. Please wait.",
+      event: "TEMPLATES_LOADING",
+    };
+  }
+
+  // ── UNKNOWN or low confidence — strict rejection ──────
+  if (idResult.detected === "UNKNOWN" || !idResult.confident) {
+    const reason = idResult.detected === "UNKNOWN"
+      ? "Unknown test strip. Please use a CycleIQ LH or FSH cassette."
+      : "Strip type unclear. Reposition the cassette so the label is clearly visible.";
+    return {
+      ok: false,
+      lhConfirmed: false, fshDetected: false,
+      reason,
+      event: "UNKNOWN_TEST_TYPE",
+    };
+  }
+
+  // ── Confirmed wrong type ──────────────────────────────
+  if (idResult.detected !== expectedType) {
+    const isFsh = idResult.detected === "FSH";
+    const msg = isFsh
+      ? "FSH test strip detected. You are using the LH scanner. Please switch to the FSH scanner."
+      : "LH test strip detected. You are using the FSH scanner. Please switch to the LH scanner.";
+    return {
+      ok: false,
+      lhConfirmed: false,
+      fshDetected: isFsh,
+      reason: msg,
+      event: isFsh ? "WRONG_TEST_TYPE_FSH" : "WRONG_TEST_TYPE_LH",
+    };
+  }
+
+  // ── Confirmed correct type ────────────────────────────
+  return {
+    ok: true,
+    lhConfirmed: idResult.detected === expectedType && idResult.confident,
+    fshDetected: idResult.detected === "FSH" && idResult.confident,
+  };
 }
 
 // ─────────────────────────────────────────────────────────
@@ -679,6 +761,30 @@ async function _checkTestType(canvas, guide, map, expectedType) {
 // ─────────────────────────────────────────────────────────
 
 document.addEventListener("DOMContentLoaded", () => {
+  // ── Wire up the template-state change callback ────────
+  // validator.js calls this whenever template state changes.
+  window._onTemplateStateChange = function(state) {
+    console.log(`[StrictVal] Template state changed: ${state}`);
+
+    if (state === "READY") {
+      // Templates loaded — resume normal validation on the next frame.
+      // If the camera is active the existing check loop will pick it up.
+      console.log("[StrictVal] Templates READY — validation can proceed");
+      return;
+    }
+
+    if (state === "FAILED") {
+      _setCaptureButtonEnabled(false);
+      window.__cycleIQCaptureAllowed = false;
+      if (typeof setAligned === "function") {
+        setAligned(false, "Unable to load strip recognition. Please retry.");
+      }
+      if (typeof updateScannerStatus === "function") {
+        updateScannerStatus("TEMPLATES_FAILED");
+      }
+    }
+  };
+
   // Poll until app.js has set up its globals
   const waitForApp = setInterval(() => {
     if (typeof checkAlignment !== "function" || typeof setAligned !== "function") return;
