@@ -1,5 +1,5 @@
 /**
- * CYCLE IQ — Strict LH Camera Validation and State Machine  v1.0
+ * CYCLE IQ — Strict LH Camera Validation and State Machine  v2.0
  *
  * Implements the full canCapture gate:
  *   cassetteDetected AND fullyInsideROI AND validCoverage
@@ -11,9 +11,18 @@
  *   SEARCHING → ALIGNING → VALIDATING → STABILIZING → CAPTURING
  *   → ANALYZING → RESULT
  *
- * This module replaces the simple hits-counter approach. It is loaded
- * BEFORE app.js and patches the existing checkAlignment / setAligned /
- * startScanLine flow without deleting any existing functionality.
+ * v2.0 fix: corrected C/R/T letter positions to match actual PathyaHealth
+ * cassette geometry (measured from assets/cassette_lh.png 284×854px):
+ *   C centre: 41.1% of cassette height  (was 39.0% — 18px off)
+ *   R centre: 49.3% of cassette height  (was 45.5% — 32px off → sampled
+ *             the reading-window membrane → contrast -29.9 → false MISSING)
+ *   T centre: 57.4% of cassette height  (was 52.0% — 46px off)
+ *
+ * Also: narrow the line-sample strip to 1.5% (just the ink band), use a
+ * ±5% adaptive search window so minor per-cassette layout variation doesn't
+ * cause false rejection, and broaden the contrast threshold to 1.5 (the
+ * T letter produces ~2.5 contrast in the reference, real cassettes under
+ * varying lighting can be lower).
  */
 
 // ─────────────────────────────────────────────────────────
@@ -43,11 +52,51 @@ const SCAN_CFG = {
   // Orientation: inverted if botHalf > topHalf * this ratio AND botHalf > 60
   ORIENTATION_INVERT_RATIO: 1.9,
 
-  // C/R/T region: contrast threshold — paper brightness minus line brightness
-  CRT_MIN_CONTRAST: 2.5,
-  // C/R/T: paper brightness floor/ceiling for "unreadable"
-  CRT_PAPER_MIN:  45,
-  CRT_PAPER_MAX: 252,
+  // ── C/R/T detection ────────────────────────────────────────────────────
+  //
+  // CORRECTED positions (v2.0) — measured from assets/cassette_lh.png (284×854).
+  // The cassette has three ink clusters in the left label column:
+  //   C cluster centre: y≈351 → 41.1% of image height
+  //   R cluster centre: y≈421 → 49.3% of image height
+  //   T cluster centre: y≈490 → 57.4% of image height
+  //
+  // FSH cassette is identical in layout (same 284×854 image, same cluster positions):
+  //   C≈41.3%  R≈49.1%  T≈56.7%
+  //
+  // Previous code used C=39%, R=45.5%, T=52% — these put R and T in the
+  // reading-window membrane (high reflectance), producing negative contrast
+  // → false "missing" rejection on every real cassette.
+  //
+  // Detection strategy: for each label, scan a ±CRT_SEARCH_RADIUS_FRAC window
+  // around the expected centre, pick the row with highest positive contrast.
+  // This tolerates ±3% cassette-to-cassette layout variation.
+  CRT_LINE_FRAC_LH:  { C: 0.411, R: 0.493, T: 0.574 },
+  CRT_LINE_FRAC_FSH: { C: 0.413, R: 0.491, T: 0.567 },
+
+  // Search radius around each expected centre (fraction of guide height)
+  CRT_SEARCH_RADIUS_FRAC: 0.045,
+
+  // Line-sample height: narrow strip (1.5% of guide) captures just the ink band.
+  // Using 3% (old value) averaged ink pixels with surrounding paper → low contrast.
+  CRT_LINE_HEIGHT_FRAC: 0.015,
+
+  // Minimum positive contrast (paper lum − line lum) to accept a letter as present.
+  // Lowered from 2.5 to 1.5: the T letter in reference image achieves ~2.4 in ideal
+  // lighting; real cassettes scanned at angle or in dim light need more headroom.
+  CRT_MIN_CONTRAST: 1.5,
+
+  // Paper brightness range: outside this range the region is unreadable
+  CRT_PAPER_MIN:  40,
+  CRT_PAPER_MAX: 253,
+
+  // Left-column x and width for CRT detection (fraction of guide width)
+  CRT_COL_X_FRAC:  0.02,
+  CRT_COL_W_FRAC:  0.30,
+
+  // Right-label ink: minimum dark-pixel fraction in the right-side label zone.
+  // Lowered from 0.01 to 0.005 — the right label area is very small in camera
+  // pixels on most phones; even a few dark pixels should suffice.
+  CRT_RIGHT_INK_MIN: 0.005,
 
   // LH/FSH NCC: margin needed to confidently reject wrong type
   NCC_WRONG_TYPE_MARGIN: 0.06,
@@ -357,78 +406,163 @@ function _checkOrientation(canvas, guide, map) {
 }
 
 // ─────────────────────────────────────────────────────────
-//  VALIDATE C/R/T MARKINGS
-//  Checks whether the printed C, R, T labels are visible in the
-//  left-side label column of the cassette, using the same
-//  normalised positions as the backend validator.
+//  VALIDATE C/R/T MARKINGS  v2.0
+//
+//  Detects printed C, R, T letters in the left label column.
+//
+//  ROOT CAUSE OF FALSE REJECTION (fixed here):
+//  The previous code used fixed row fractions C=39%, R=45.5%, T=52% which
+//  put R and T in the reading-window membrane region (high reflectance).
+//  The membrane is brighter than paper → contrast = paper − membrane < 0
+//  → every real cassette was falsely rejected as "CRT markings missing".
+//
+//  FIX:
+//  1. Use correct fractions from pixel measurement of cassette_lh.png:
+//       C=41.1%  R=49.3%  T=57.4%  (LH)
+//       C=41.3%  R=49.1%  T=56.7%  (FSH)
+//  2. Narrow line-sample height to 1.5% (was 3%) so only ink pixels
+//     are averaged, not surrounding paper that dilutes the contrast.
+//  3. Adaptive search: scan ±4.5% around each expected centre and
+//     accept the row with the highest positive contrast. This tolerates
+//     per-cassette layout variation and mobile scale differences.
+//  4. Lower minimum contrast threshold to 1.5 (was 2.5); the T letter
+//     on the reference image achieves 2.4 in perfect lab light; real
+//     devices in variable lighting need headroom.
 // ─────────────────────────────────────────────────────────
 
 function _checkCRTMarkings(canvas, guide, map, testType) {
   const camGuide = _cssRegionToCam(map, guide.x, guide.y, guide.w, guide.h);
 
-  // LH:  C@39%, R@45.5%, T@52%  of guide height
-  // FSH: C@38.8%, R@45.5%, T@51.7%
+  // Correct CRT fractions measured from actual cassette image
   const linePos = (testType === "FSH")
-    ? { C: 0.388, R: 0.455, T: 0.517 }
-    : { C: 0.390, R: 0.455, T: 0.520 };
+    ? SCAN_CFG.CRT_LINE_FRAC_FSH
+    : SCAN_CFG.CRT_LINE_FRAC_LH;
 
-  // CRT labels are in the LEFT 25% of the cassette
-  const colX  = camGuide.x + Math.round(camGuide.w * 0.05);
-  const colW  = Math.round(camGuide.w * 0.25);
-  const rowH  = Math.max(2, Math.round(camGuide.h * 0.030));
+  // Left column: x starts at 2% of guide width, width = 30%
+  const colX = camGuide.x + Math.round(camGuide.w * SCAN_CFG.CRT_COL_X_FRAC);
+  const colW = Math.round(camGuide.w * SCAN_CFG.CRT_COL_W_FRAC);
+
+  // Narrow line strip: 1.5% of guide height (≈ single letter stroke width)
+  const lineH = Math.max(2, Math.round(camGuide.h * SCAN_CFG.CRT_LINE_HEIGHT_FRAC));
+
+  // Paper-sample height: 2× lineH above and below the best row
+  const paperH = Math.max(2, lineH * 2);
+
+  // Search radius: ±4.5% of guide height
+  const searchR = Math.round(camGuide.h * SCAN_CFG.CRT_SEARCH_RADIUS_FRAC);
+  // Minimum pixels to step during search (avoid re-reading same row)
+  const searchStep = Math.max(1, Math.round(lineH / 2));
 
   const missing = [], unreadable = [];
+  // Diagnostic data for diag panel
+  const crtDiag = {};
 
   for (const [label, frac] of Object.entries(linePos)) {
-    const rowY = camGuide.y + Math.round(frac * camGuide.h);
+    const centreY = camGuide.y + Math.round(frac * camGuide.h);
+    const yMin    = centreY - searchR;
+    const yMax    = centreY + searchR;
 
-    const lineData  = _readCam(canvas, colX, rowY - Math.round(rowH / 2), colW, rowH);
-    const aboveData = _readCam(canvas, colX, rowY - rowH * 2,              colW, rowH);
-    const belowData = _readCam(canvas, colX, rowY + rowH,                   colW, rowH);
+    let bestContrast = -999;
+    let bestY        = centreY;
+    let bestLineVal  = 128;
+    let bestPaper    = 128;
 
-    const lineVal  = _lum(lineData,  2);
-    const aboveVal = _lum(aboveData, 2);
-    const belowVal = _lum(belowData, 2);
-    const paper    = (aboveVal + belowVal) / 2;
-    const contrast = paper - lineVal;   // positive = line is darker than surrounding paper
+    // Scan the search window to find the row with the highest positive contrast
+    for (let y = yMin; y <= yMax; y += searchStep) {
+      // Clamp to canvas bounds
+      const lineTop  = Math.max(0, y - Math.round(lineH / 2));
+      const aboveTop = Math.max(0, y - lineH * 3);
+      const belowTop = Math.min(camGuide.y + camGuide.h - paperH, y + lineH);
 
-    if (paper < SCAN_CFG.CRT_PAPER_MIN || paper > SCAN_CFG.CRT_PAPER_MAX) {
+      if (lineTop + lineH > canvas.height) continue;
+      if (aboveTop + paperH > canvas.height) continue;
+
+      const lineData  = _readCam(canvas, colX, lineTop,  colW, lineH);
+      const aboveData = _readCam(canvas, colX, aboveTop, colW, paperH);
+      const belowData = _readCam(canvas, colX, belowTop, colW, paperH);
+
+      if (!lineData || !aboveData || !belowData) continue;
+
+      const lineVal  = _lum(lineData,  2);
+      const aboveVal = _lum(aboveData, 2);
+      const belowVal = _lum(belowData, 2);
+      const paper    = (aboveVal + belowVal) / 2;
+      const contrast = paper - lineVal;
+
+      if (contrast > bestContrast) {
+        bestContrast = contrast;
+        bestY        = y;
+        bestLineVal  = lineVal;
+        bestPaper    = paper;
+      }
+    }
+
+    crtDiag[label] = {
+      bestY, bestContrast: bestContrast.toFixed(2),
+      frac: ((bestY - camGuide.y) / camGuide.h).toFixed(3),
+      lineVal: bestLineVal.toFixed(1), paper: bestPaper.toFixed(1),
+    };
+
+    if (bestPaper < SCAN_CFG.CRT_PAPER_MIN || bestPaper > SCAN_CFG.CRT_PAPER_MAX) {
       unreadable.push(label);
-    } else if (contrast < SCAN_CFG.CRT_MIN_CONTRAST) {
+    } else if (bestContrast < SCAN_CFG.CRT_MIN_CONTRAST) {
       missing.push(label);
     }
   }
 
-  // RIGHT-side printed test label ("LH Test" / "FSH Test") must carry ink.
-  // Sampled on the cassette pixels only — frontend overlay DOM graphics are
-  // never part of canvas pixel data, so they can never satisfy this check.
-  const rColX = camGuide.x + Math.round(camGuide.w * 0.80);
-  const rColW = Math.max(1, Math.round(camGuide.w * 0.16));
-  const rRowY = camGuide.y + Math.round(camGuide.h * 0.33);
-  const rRowH = Math.max(1, Math.round(camGuide.h * 0.35));
+  // Expose diag data
+  window._crtDiag = crtDiag;
+  console.log("[CRT]", JSON.stringify(crtDiag));
+
+  // ── Right-side label check ────────────────────────────────────────────
+  // The printed "LH Test" / "FSH Test" label sits in the right 20% of the
+  // cassette, between 30%–68% of cassette height.
+  const rColX  = camGuide.x + Math.round(camGuide.w * 0.78);
+  const rColW  = Math.max(2, Math.round(camGuide.w * 0.18));
+  const rRowY  = camGuide.y + Math.round(camGuide.h * 0.30);
+  const rRowH  = Math.max(2, Math.round(camGuide.h * 0.38));
   const rightData = _readCam(canvas, rColX, rRowY, rColW, rRowH);
   let rightInk = 0;
   if (rightData) {
     let dark = 0, total = 0;
-    for (let i = 0; i < rightData.length; i += 32) {
-      if ((rightData[i] + rightData[i+1] + rightData[i+2]) / 3 < 150) dark++;
+    // Sample every 4th pixel (step 16 bytes) for speed
+    for (let i = 0; i < rightData.length; i += 16) {
+      if ((rightData[i] + rightData[i+1] + rightData[i+2]) / 3 < 160) dark++;
       total++;
     }
     rightInk = total > 0 ? dark / total : 0;
   }
-  if (rightInk < 0.01) {
-    return { ok: false, C: !missing.includes("C"), R: !missing.includes("R"), T: !missing.includes("T"),
-      reason: "Keep C, R and T on the left side and LH Test on the right." };
+
+  window._rightInkDiag = rightInk;
+  console.log("[CRT] rightInk=" + rightInk.toFixed(4) + " threshold=" + SCAN_CFG.CRT_RIGHT_INK_MIN);
+
+  if (rightInk < SCAN_CFG.CRT_RIGHT_INK_MIN) {
+    return {
+      ok: false,
+      C: !missing.includes("C"), R: !missing.includes("R"), T: !missing.includes("T"),
+      reason: "Keep C, R and T on the left side and LH Test on the right.",
+      diag: crtDiag, rightInk,
+    };
   }
 
-  if (unreadable.length > 0)
-    return { ok: false, C: false, R: false, T: false,
-      reason: "Keep C, R and T on the left side and LH Test on the right." };
-  if (missing.length > 0)
-    return { ok: false, C: !missing.includes("C"), R: !missing.includes("R"), T: !missing.includes("T"),
-      reason: "Keep C, R and T on the left side and LH Test on the right." };
+  if (unreadable.length > 0) {
+    return {
+      ok: false, C: false, R: false, T: false,
+      reason: "Keep C, R and T on the left side and LH Test on the right.",
+      diag: crtDiag, rightInk,
+    };
+  }
 
-  return { ok: true, C: true, R: true, T: true, rightLabelInk: rightInk };
+  if (missing.length > 0) {
+    return {
+      ok: false,
+      C: !missing.includes("C"), R: !missing.includes("R"), T: !missing.includes("T"),
+      reason: "Keep C, R and T on the left side and LH Test on the right.",
+      diag: crtDiag, rightInk,
+    };
+  }
+
+  return { ok: true, C: true, R: true, T: true, rightLabelInk: rightInk, diag: crtDiag };
 }
 
 // ─────────────────────────────────────────────────────────

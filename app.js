@@ -175,6 +175,14 @@ function updateDiagPanel() {
   R visible:   ${checks.rVisible      ? "✓" : "✗"}
   T visible:   ${checks.tVisible      ? "✓" : "✗"}
 
+<b>CRT Detail</b>
+${(() => {
+  const d = window._crtDiag || {};
+  const ri = window._rightInkDiag;
+  const fmt = (l) => d[l] ? `  ${l}: contrast=${d[l].bestContrast} @ ${(d[l].frac*100).toFixed(1)}%` : `  ${l}: ?`;
+  return [fmt('C'), fmt('R'), fmt('T'), `  RightInk: ${ri != null ? ri.toFixed(4) : '?'}`].join('\n');
+})()}
+
 <b>Capture Pipeline</b>
   Status: ${diag.apiStatus}
   Result: ${diag.evalStatus}
